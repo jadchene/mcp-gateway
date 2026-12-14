@@ -55,6 +55,7 @@ export class StreamableHttpClient extends SdkMcpClient {
           && response?.id === null
           && response?.error?.code === -32000
           && response?.error?.message === "Bad Request")
+        || (response?.error?.code === -32000 && response?.error?.message === "Bad Request: Server not initialized")
         || response?.error?.message === "Session not found";
     } catch {
       return false;

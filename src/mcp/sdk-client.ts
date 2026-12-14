@@ -24,6 +24,9 @@ import { SUPPORTED_MCP_PROTOCOL_VERSIONS } from "./versions.ts";
 
 const MAX_RESTART_ATTEMPTS = 3;
 const CONNECT_TIMEOUT_MS = 30_000;
+const HTTP_PING_INTERVAL_MS = 10_000;
+const HTTP_PING_TIMEOUT_MS = 5_000;
+const HTTP_PING_FAILURE_LIMIT = 2;
 const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const MAX_DOWNSTREAM_TOOLS = 5_000;
 const MAX_TOOL_CATALOG_BYTES = 5 * 1024 * 1024;
@@ -55,6 +58,14 @@ export class SdkMcpClient implements McpClient {
   private metadata: ServiceMetadata | null = null;
   /** 透明模式的注册表刷新回调和当前现代协议订阅。 */
   private toolsChanged?: () => void;
+  /** 只在非主动关闭时通知注册表。 */
+  private connectionClosed?: () => void;
+  /** 心跳只属于建立它的 HTTP 会话，切换连接时同时取消计时器和请求。 */
+  private heartbeat?: AbortController;
+  /** 在后台重连前向服务状态页说明下架原因，不阻止后续建连。 */
+  private heartbeatFailure: string | null = null;
+  /** HTTP 请求被明确拒绝时暂停自动补读，手动操作仍可重试。 */
+  private requestRejected = false;
   private toolSubscription?: AbortController;
   private readonly formElicitationBridge = new FormElicitationBridge();
 
@@ -79,8 +90,8 @@ export class SdkMcpClient implements McpClient {
     return this.unavailableReason !== null;
   }
 
-  /** 显示实际连接状态，连接关闭后立即变为 false。 */
-  public get isConnected(): boolean { return this.client !== null; }
+  /** 暂时保留会话标识以便恢复时，服务仍然处于离线状态。 */
+  public get isConnected(): boolean { return this.client !== null && !this.heartbeatFailure; }
 
   /** 配置热更新时可以沿用同一连接的有效目录。 */
   public get cachedMetadata(): ServiceMetadata | null { return this.metadata; }
@@ -88,11 +99,20 @@ export class SdkMcpClient implements McpClient {
   /** 仅由显式启动或恢复操作重新启用连接。 */
   public activate(): void { this.disposed = false; }
 
+  /** 进程重启次数耗尽或 HTTP 请求被拒绝时，停止后台重试。 */
+  public get canRetryMetadata(): boolean {
+    return !this.disposed && !this.isUnavailable && !this.requestRejected;
+  }
+
   /** 切换工具监听时保留已建立的下游会话。 */
-  public watchTools(listener?: () => void): void {
+  public watchTools(listener?: () => void, onDisconnect = listener): void {
     const changed = Boolean(this.toolsChanged) !== Boolean(listener);
     this.toolsChanged = listener;
-    if (changed && this.client) this.configureToolSubscription(this.client);
+    this.connectionClosed = onDisconnect;
+    // 手动重载配置时，也允许恢复此前被下游拒绝的订阅。
+    if (this.client && (changed || (listener && !this.toolSubscription))) {
+      this.configureToolSubscription(this.client);
+    }
   }
 
   /** 旧版协议直接推送通知，现代协议通过 SDK 订阅目录变更。 */
@@ -120,6 +140,10 @@ export class SdkMcpClient implements McpClient {
         if (!signal.aborted) this.logger.warn("downstream.tools_subscription_failed", {
           serviceId: this.key, message: String(error)
         });
+        if (!signal.aborted && isHttpRequestRejected(error)) {
+          this.toolSubscription = undefined;
+          return;
+        }
       }
       if (signal.aborted) return;
       await delay(retryMs, undefined, { signal, ref: false }).catch(() => undefined);
@@ -127,16 +151,12 @@ export class SdkMcpClient implements McpClient {
     }
   }
 
-  /**
-   * Returns the terminal unavailability reason.
-   */
+  /** 返回重启次数耗尽或连续心跳失败的原因。 */
   public get unavailableMessage(): string | null {
-    return this.unavailableReason;
+    return this.unavailableReason ?? this.heartbeatFailure;
   }
 
-  /**
-   * Returns restart attempts consumed by this lifecycle.
-   */
+  /** stdio 记录进程重启次数，HTTP 记录连续读取目录失败次数。 */
   public get restartCount(): number {
     return this.restartAttempts;
   }
@@ -188,7 +208,7 @@ export class SdkMcpClient implements McpClient {
    * Refreshes server identity and the complete tool catalog.
    */
   public async getMetadata(): Promise<ServiceMetadata> {
-    return this.executeWithRecovery(async (client) => {
+    return this.executeWithRecovery("metadata", async (client) => {
       const tools = await this.requestToolsList(client);
       if (this.client !== client) throw new Error("Downstream connection changed while reading its catalog.");
       this.metadata = {
@@ -206,7 +226,7 @@ export class SdkMcpClient implements McpClient {
    * Lists the downstream tools using SDK caching and pagination behavior.
    */
   public async listTools(): Promise<ToolDefinition[]> {
-    return this.executeWithRecovery((client) => this.requestToolsList(client));
+    return this.executeWithRecovery("tools", (client) => this.requestToolsList(client));
   }
 
   /**
@@ -323,7 +343,17 @@ export class SdkMcpClient implements McpClient {
         message: error.message
       });
     };
-    client.onclose = () => this.clearConnection(client);
+    client.onclose = () => {
+      // 能正常列出工具却反复退出的进程，也必须受 stdio 重启次数限制。
+      if (this.client === client && !this.disposed && this.metadata && this.service.transport.type === "stdio") {
+        if (this.restartAttempts >= MAX_RESTART_ATTEMPTS) {
+          this.unavailableReason = `Service '${this.key}' exited after ${MAX_RESTART_ATTEMPTS} restart attempts.`;
+        } else {
+          this.restartAttempts += 1;
+        }
+      }
+      this.clearConnection(client);
+    };
 
     const transport = transportFactory();
     try {
@@ -333,6 +363,7 @@ export class SdkMcpClient implements McpClient {
         throw new Error(`Service '${this.key}' is stopped.`);
       }
       this.client = client;
+      if (this.service.transport.type === "http") this.startHeartbeat(client);
       this.configureToolSubscription(client);
       this.logger.info("downstream.connected", {
         serviceId: this.key,
@@ -343,6 +374,55 @@ export class SdkMcpClient implements McpClient {
       await client.close().catch(() => undefined);
       throw error;
     }
+  }
+
+  /** 独立检查空闲 HTTP 会话，不占用注册表的重载队列，也不重放工具请求。 */
+  private startHeartbeat(client: Client): void {
+    this.heartbeatFailure = null;
+    const controller = new AbortController();
+    this.heartbeat = controller;
+    const { signal } = controller;
+    let failures = 0;
+    let pending = false;
+    const timer = setInterval(async () => {
+      if (pending || signal.aborted || this.disposed || this.client !== client) return;
+      pending = true;
+      try {
+        const options = { timeout: HTTP_PING_TIMEOUT_MS, signal };
+        // 现代协议没有 ping，使用握手时已成功的只读发现请求确认服务仍能响应。
+        if (client.getProtocolEra() === "modern") await client.discover(options);
+        else await client.ping(options);
+        failures = 0;
+      } catch (error) {
+        if (signal.aborted || this.disposed || this.client !== client) return;
+        // 部分下游未实现 ping，协议层明确返回“方法不存在”仍表明服务在线。
+        if (client.getProtocolEra() === "legacy" && error instanceof ProtocolError
+          && error.code === ProtocolErrorCode.MethodNotFound) {
+          failures = 0;
+          return;
+        }
+        failures += 1;
+        const cause = normalizeError(error);
+        this.logger.warn("downstream.heartbeat_failed", { serviceId: this.key, failures, message: cause.message });
+        if (failures < HTTP_PING_FAILURE_LIMIT) return;
+        this.heartbeatFailure = `HTTP 心跳连续失败 ${failures} 次：${cause.message}`;
+        const expired = this.isSessionExpired(cause, client);
+        this.requestRejected = !expired && isHttpRequestRejected(cause);
+        // 旧版单会话服务不接受重复初始化。网络中断时撤下工具，保留会话供只读恢复。
+        if (!expired && !this.requestRejected && client.getProtocolEra() === "legacy" && client.transport?.sessionId) {
+          controller.abort();
+          this.metadata = null;
+          this.tools.clear();
+          this.connectionClosed?.();
+          return;
+        }
+        await this.disposeConnection(client);
+      } finally {
+        pending = false;
+      }
+    }, HTTP_PING_INTERVAL_MS);
+    timer.unref();
+    signal.addEventListener("abort", () => clearInterval(timer), { once: true });
   }
 
   /**
@@ -360,7 +440,10 @@ export class SdkMcpClient implements McpClient {
    * Fetches and stores full SDK tool definitions without simplifying JSON Schema.
    */
   private async requestToolsList(client: Client): Promise<ToolDefinition[]> {
-    const result = await client.listTools(undefined, this.toolsChanged ? { cacheMode: "refresh" } : undefined);
+    const result = await client.listTools(undefined, {
+      cacheMode: this.toolsChanged || this.heartbeatFailure ? "refresh" : "use",
+      timeout: this.heartbeatFailure ? HTTP_PING_TIMEOUT_MS : undefined
+    });
     if (this.client !== client) throw new Error("Downstream connection changed while listing tools.");
     if (result.tools.length > MAX_DOWNSTREAM_TOOLS) {
       throw new ResourceLimitError(`Service '${this.key}' returned more than ${MAX_DOWNSTREAM_TOOLS} tools.`);
@@ -375,7 +458,12 @@ export class SdkMcpClient implements McpClient {
   /**
    * 重试只读元数据请求的传输或会话错误，保留其他协议及 HTTP 错误。
    */
-  private async executeWithRecovery<T>(operation: (client: Client) => Promise<T>): Promise<T> {
+  private async executeWithRecovery<T>(
+    read: "metadata" | "tools",
+    operation: (client: Client) => Promise<T>
+  ): Promise<T> {
+    const http = this.service.transport.type === "http";
+    let renewedSession = false;
     while (true) {
       if (this.unavailableReason) {
         throw new Error(this.unavailableReason);
@@ -383,10 +471,32 @@ export class SdkMcpClient implements McpClient {
       let client: Client | null = null;
       try {
         client = await this.requireClient();
-        return await operation(client);
+        const result = await operation(client);
+        if (http) {
+          this.restartAttempts = 0;
+          this.requestRejected = false;
+          if (this.heartbeatFailure && client === this.client) this.startHeartbeat(client);
+        }
+        return result;
       } catch (error) {
         const normalized = normalizeError(error);
-        if (isNonRetryable(normalized) && !this.isSessionExpired(normalized, client)) {
+        const expired = this.isSessionExpired(normalized, client);
+        if (http) {
+          // 已失效的旧会话允许立即换一次，其他连接错误交给注册表退避重试。
+          // 注册表读取被拒绝时撤下旧目录并停止订阅，单次工具查询保留会话。
+          this.requestRejected = !expired && isHttpRequestRejected(normalized);
+          const resuming = client && this.heartbeatFailure && client === this.client;
+          if (expired || (!resuming && !isNonRetryable(normalized)) || (read === "metadata" && this.requestRejected)) {
+            await this.disposeConnection(client);
+          }
+          if (expired && !renewedSession) {
+            renewedSession = true;
+            continue;
+          }
+          this.restartAttempts += 1;
+          throw normalized;
+        }
+        if (isNonRetryable(normalized)) {
           throw normalized;
         }
         await this.disposeConnection(client);
@@ -424,12 +534,14 @@ export class SdkMcpClient implements McpClient {
       return;
     }
     this.formElicitationBridge.reset(new Error(`Downstream service '${this.key}' connection was closed.`));
+    this.heartbeat?.abort();
+    this.heartbeat = undefined;
     this.toolSubscription?.abort();
     this.toolSubscription = undefined;
     this.client = null;
     this.tools.clear();
     this.metadata = null;
-    if (!this.disposed) this.toolsChanged?.();
+    if (!this.disposed) this.connectionClosed?.();
   }
 }
 
@@ -475,6 +587,11 @@ function isNonRetryable(error: Error): boolean {
     return true;
   }
   return error instanceof SdkHttpError && error.status >= 400 && error.status < 500;
+}
+
+/** 明确的参数和鉴权拒绝应等待人工重连或配置重载，旧会话失效由调用方优先处理。 */
+function isHttpRequestRejected(error: unknown): boolean {
+  return error instanceof SdkHttpError && [400, 401, 403].includes(error.status);
 }
 
 class ResourceLimitError extends Error {}

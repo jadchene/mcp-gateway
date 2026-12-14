@@ -35,7 +35,7 @@ export function createGatewayMcpServer(
 ): McpServer {
   const serverOptions: ServerOptions = {
     ...(engine.registry.toolCatalog ? {
-      instructions: `Start with gateway_list_services for the current service IDs and tool discovery mode. Follow its transparentTools flag. Services at connection time: ${(options.configuredServiceIds ?? engine.registry.listServices().map(({ config }) => config.serviceId)).join(", ")}.`
+      instructions: `Search this gateway by service ID and action. Call matching published tools directly with their own arguments. Use gateway_list_services if the service ID or current mode is unclear. Services at connection time: ${(options.configuredServiceIds ?? engine.registry.listServices().map(({ config }) => config.serviceId)).join(", ")}.`
     } : {}),
     supportedProtocolVersions: [...SUPPORTED_MCP_PROTOCOL_VERSIONS],
     capabilities: {

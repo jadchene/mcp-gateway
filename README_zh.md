@@ -116,14 +116,24 @@ HTTP 下游和更多配置项见 [config.example.json](config.example.json)。
 
 配置文件保存后自动重载。如果新配置无效，网关继续使用上一次有效配置。
 
+### 下游断线与恢复
+
+网关每 10 秒检查一次已连接的 HTTP 下游，单次超时为 5 秒。MCP `2026-07-28` 使用 `server/discover`，旧版使用 `ping`。连续两次心跳失败后，网关将服务标为离线并撤下其工具。即使没有工具调用，检查也会继续。
+
+如果 HTTP 下游晚于网关启动，或运行中检测到断线，网关会在 1、2、4、8、16 秒后重试，之后每 30 秒尝试一次。stdio 子进程退出时，网关收到关闭事件就会撤下工具并安排重启。每个 stdio 客户端最多自动重启 3 次。退出事件无法检测仍在运行但已无响应的进程。
+
+两种模式都会在恢复后重新读取工具列表。透明聚合模式会在工具撤下和重新发布时通知已订阅的客户端。网关不会重放失败的工具调用。
+
+手动断开、禁用或删除服务会停止重试。遇到 HTTP 400、401、403 时，除已识别的会话失效外，网关会暂停自动重试。检查地址和凭据后，保存配置或在“服务状态”页手动连接。
+
 ### 网关工具
 
 在配置文件顶层设置 `"transparentTools": true`，或在 Web 页面的「通用设置」开启「透明聚合模式」并保存。该开关默认关闭。
 
-先调用 `gateway_list_services`，从返回的 `services` 中选取目标服务的 `serviceId`，再按结果顶层的 `transparentTools` 选择调用方式。
+已知 `serviceId` 时可直接复用。已找到网关暴露的下游工具时可直接调用。服务 ID 或模式不明确时，再用 `gateway_list_services` 查询已启用服务和当前的 `transparentTools` 标记。
 
-- **透明模式（`true`）**：在客户端工具搜索中同时使用返回的 `serviceId` 和操作关键词。例如，若服务 ID 为 `database`，要列出数据表就搜索 `database list tables`。选中当前网关下匹配的工具，按该工具的参数直接调用。
-- **路由模式（`false`）**：用返回的 `serviceId` 调用 `gateway_list_tools`，按需通过 `gateway_get_tool_schema` 获取参数定义，再把 `serviceId`、`toolName` 和 `arguments` 传给 `gateway_call_tool`。下游工具无参数时，`arguments` 传 `{}`。
+- **透明模式（`true`）**：按 `serviceId` 和操作关键词搜索（例如 `database list tables`），用匹配工具自身的参数直接调用。
+- **路由模式（`false`）**：将 `serviceId`、`toolName` 和 `arguments` 传给 `gateway_call_tool`。工具名未知时用 `gateway_list_tools` 查找，参数不明确时用 `gateway_get_tool_schema` 查询。无参数时传 `{}`。
 
 | 网关工具 | 适用模式 | 说明 |
 | --- | --- | --- |

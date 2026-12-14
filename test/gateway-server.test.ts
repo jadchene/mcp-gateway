@@ -348,7 +348,7 @@ test("McpGatewayEngine advertises non-blank identifiers and tool purposes", () =
   assert.equal(getService.description, "Inspects a service's connection status, server metadata, and last error.");
   assert.deepEqual(getService.inputSchema?.properties?.serviceId, {
     type: "string",
-    description: "Exact, case-sensitive service ID from gateway_list_services.",
+    description: "Exact, case-sensitive downstream service ID.",
     minLength: 1,
     pattern: "\\S"
   });
@@ -361,7 +361,7 @@ test("McpGatewayEngine advertises non-blank identifiers and tool purposes", () =
   assert.equal(callTool.description, "Calls one downstream tool and forwards its result.");
   assert.deepEqual(callTool.inputSchema?.properties?.toolName, {
     type: "string",
-    description: "Exact, case-sensitive tool name from gateway_list_tools.",
+    description: "Exact, case-sensitive downstream tool name.",
     minLength: 1,
     pattern: "\\S"
   });

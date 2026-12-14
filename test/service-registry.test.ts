@@ -4,9 +4,30 @@ import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createServer } from "node:net";
-import { ConfigLoader } from "../src/config.ts";
+import { ConfigLoader, validateGatewayConfig } from "../src/config.ts";
 import { Logger } from "../src/logger.ts";
 import { ServiceRegistry } from "../src/service-registry.ts";
+
+test("路由模式在 stdio 子进程退出时撤下工具，重启后读取新进程的目录", async (t) => {
+  const registry = new ServiceRegistry("unused", new ConfigLoader(), new Logger());
+  try {
+    await registry.initialize(validateGatewayConfig({ services: [{
+      serviceId: "demo", name: "Demo", transport: { type: "stdio", command: process.execPath,
+        args: [join(process.cwd(), "test/fixtures/changing-tools-service.ts"), "2025-11-25", "--exit-test"] }
+    }] }));
+    const processTool = () => registry.listTools("demo").find(tool => tool.name.startsWith("process_"))?.name;
+    const previous = processTool();
+    assert.ok(previous);
+    await registry.callTool("demo", "end_session", {});
+    await t.waitFor(() => assert.equal(registry.getService("demo")?.runtime.available, false));
+    assert.deepEqual(registry.listTools("demo"), []);
+    await t.waitFor(() => assert.ok(processTool()), { timeout: 5000 });
+    assert.notEqual(processTool(), previous);
+    assert.equal(registry.getService("demo")?.runtime.restartAttempts, 1);
+  } finally {
+    await registry.dispose();
+  }
+});
 
 test("ServiceRegistry surfaces an invalid initial config", async () => {
   const tempDir = await mkdtemp(join(tmpdir(), "mcp-gateway-"));

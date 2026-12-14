@@ -53,19 +53,17 @@ export interface McpClient {
   readonly cachedMetadata: ServiceMetadata | null;
   /** 允许已显式停止的客户端重新建立连接。 */
   activate(): void;
-  /** 根据聚合模式切换下游目录监听，连接恢复后继续使用同一回调。 */
-  watchTools(listener?: () => void): void;
+  /** 目录订阅与断线处理分开，路由模式可只监听断线。 */
+  watchTools(listener?: () => void, onDisconnect?: () => void): void;
+  /** 自动补读是否允许继续，避免重复发送被拒绝的请求。 */
+  readonly canRetryMetadata: boolean;
   /**
    * Indicates whether the service has become unavailable after recovery exhaustion.
    */
   readonly isUnavailable: boolean;
-  /**
-   * Returns the terminal unavailability reason when one exists.
-   */
+  /** 最近一次断线或停止自动恢复的原因。 */
   readonly unavailableMessage: string | null;
-  /**
-   * Returns the restart attempts consumed by the current lifecycle.
-   */
+  /** stdio 的进程重启次数或 HTTP 的连续目录读取失败次数。 */
   readonly restartCount: number;
   /**
    * Checks whether the current client still matches a desired service config.

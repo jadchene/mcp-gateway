@@ -116,14 +116,24 @@ See [config.example.json](config.example.json) for an HTTP downstream service an
 
 The gateway reloads the file automatically and keeps the last valid configuration if a reload fails.
 
+### Downstream disconnects and recovery
+
+The gateway checks each connected HTTP downstream every 10 seconds, even when idle. Each check times out after 5 seconds. It uses `server/discover` for MCP `2026-07-28` and `ping` for older versions. After two consecutive failed checks, the gateway marks the service offline and withdraws its tools.
+
+If an HTTP downstream starts late or the gateway detects a lost connection, it retries after 1, 2, 4, 8 and 16 seconds, then every 30 seconds. When a stdio process exits, the gateway withdraws its tools on the close event and schedules a restart. Each stdio client allows up to three automatic restarts. Exit events cannot detect a process that is still running but unresponsive.
+
+Both modes refresh the tool list on recovery. Transparent mode notifies subscribed clients when tools are withdrawn and when they return. The gateway never replays failed tool calls.
+
+Disconnecting, disabling or removing the service stops retries. HTTP 400, 401 and 403 responses pause automatic retries unless the gateway recognizes an expired session. Check the URL and credentials, then save the configuration or connect manually on the service status page.
+
 ### Gateway Tools
 
 To enable transparent aggregation, set `"transparentTools": true` at the top level of the config file or turn on **透明聚合模式** under **通用设置** in the Web UI and save. The default is `false`.
 
-Call `gateway_list_services`, choose a `serviceId` from `services`, and read the top-level `transparentTools` flag in the result.
+Reuse a known `serviceId`. A matching published tool can be called directly. If the service ID or mode is unclear, `gateway_list_services` returns enabled services and the current `transparentTools` flag.
 
-- **Transparent (`true`)** — Use the returned `serviceId` and action keywords together in the client's tool search. For example, if the service ID is `database`, search for `database list tables`. Select the matching tool from this gateway and call it directly with its own arguments.
-- **Routing (`false`)** — Call `gateway_list_tools` with the returned `serviceId`. Get the schema with `gateway_get_tool_schema` if needed, then call `gateway_call_tool` with `serviceId`, `toolName`, and `arguments`. Pass `{}` for `arguments` when the tool takes no parameters.
+- **Transparent (`true`)** — Search by `serviceId` and action keywords (for example, `database list tables`) and call the matching gateway tool with its own arguments.
+- **Routing (`false`)** — Call `gateway_call_tool` with `serviceId`, `toolName`, and `arguments`. Use `gateway_list_tools` to find missing tool names and `gateway_get_tool_schema` for unfamiliar arguments. Pass `{}` when the tool takes no parameters.
 
 | Gateway tool | Mode | Description |
 | --- | --- | --- |

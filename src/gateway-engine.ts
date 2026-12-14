@@ -237,7 +237,7 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
   const tools: GatewayToolDefinition[] = [
     {
       name: "gateway_list_services",
-      description: "Find enabled services and choose a serviceId. If transparentTools is true, search this gateway's tools in the client using the returned serviceId and action keywords, then call the matching tool directly. If false, use gateway_list_tools, optionally gateway_get_tool_schema, then gateway_call_tool. Text filters match case-insensitive substrings by OR, with availability applied separately.",
+      description: "Look up an unknown service ID or the current gateway mode. If transparentTools is true, search this gateway's tools in the client using the returned serviceId and action keywords, then call the matching tool directly. If false, call gateway_call_tool, using gateway_list_tools or gateway_get_tool_schema as needed. Text filters match case-insensitive substrings by OR, with availability applied separately.",
       inputSchema: objectSchema([], {
         serviceIdFilter: stringOrArraySchema("Service ID keywords."),
         descFilter: stringOrArraySchema("Description keywords."),
@@ -252,7 +252,7 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
       name: "gateway_get_service",
       description: "Inspects a service's connection status, server metadata, and last error.",
       inputSchema: objectSchema(["serviceId"], {
-        serviceId: stringSchema("Exact, case-sensitive service ID from gateway_list_services.")
+        serviceId: stringSchema("Exact, case-sensitive downstream service ID.")
       }),
       outputSchema: outputSchemas.getService
     },
@@ -260,7 +260,7 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
       name: "gateway_list_tools",
       description: "Finds tools within one service. Text filters use case-insensitive substrings joined by OR.",
       inputSchema: objectSchema(["serviceId"], {
-        serviceId: stringSchema("Exact, case-sensitive service ID from gateway_list_services."),
+        serviceId: stringSchema("Exact, case-sensitive downstream service ID."),
         toolNameFilter: stringOrArraySchema("Tool name keywords."),
         descFilter: stringOrArraySchema("Description keywords. Matches may include negative guidance."),
         includeSchema: {
@@ -274,8 +274,8 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
       name: "gateway_get_tool_schema",
       description: "Returns schemas keyed by tool name. Unknown names appear in errors; valid schemas are retained.",
       inputSchema: objectSchema(["serviceId", "toolName"], {
-        serviceId: stringSchema("Exact, case-sensitive service ID from gateway_list_services."),
-        toolName: stringOrArraySchema("Exact, case-sensitive tool names from gateway_list_tools.")
+        serviceId: stringSchema("Exact, case-sensitive downstream service ID."),
+        toolName: stringOrArraySchema("Exact, case-sensitive downstream tool names.")
       }),
       outputSchema: outputSchemas.getToolSchema
     },
@@ -296,8 +296,8 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
       name: "gateway_call_tool",
       description: "Calls one downstream tool and forwards its result.",
       inputSchema: objectSchema(["serviceId", "toolName", "arguments"], {
-        serviceId: stringSchema("Exact, case-sensitive service ID from gateway_list_services."),
-        toolName: stringSchema("Exact, case-sensitive tool name from gateway_list_tools."),
+        serviceId: stringSchema("Exact, case-sensitive downstream service ID."),
+        toolName: stringSchema("Exact, case-sensitive downstream tool name."),
         arguments: {
           type: "object",
           description: "Downstream tool arguments matching its inputSchema. Use {} for no arguments."

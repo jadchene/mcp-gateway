@@ -74,7 +74,7 @@ export class ServiceRegistry {
   /** 同步发布工具声明和调用路由，跳过无变化的重载。 */
   private publishToolCatalog(next = this.buildToolCatalog()): void {
     for (const client of this.refreshRetries.keys()) {
-      if (!next || this.clients.get(client.key) !== client || this.stopped.has(client.key)) {
+      if (!this.canRefresh(client)) {
         this.cancelRefreshRetry(client);
       }
     }
@@ -98,9 +98,15 @@ export class ServiceRegistry {
   /** 等待重试的刷新独立计时，不占用服务生命周期队列。 */
   private refreshRetries = new Map<McpClient, NodeJS.Timeout>();
 
-  /** 在生命周期队列中刷新仍属于当前快照的下游客户端。 */
+  /** 两种模式都处理 HTTP 断线和 stdio 进程退出，仅透明模式订阅工具变更。 */
   private watchTools(client: McpClient, enabled: boolean): void {
-    client.watchTools(enabled ? () => this.queueToolRefresh(client) : undefined);
+    const refresh = () => this.queueToolRefresh(client);
+    client.watchTools(enabled ? refresh : undefined, refresh);
+  }
+
+  /** 只允许当前已启用且未被手动断开的客户端刷新目录。 */
+  private canRefresh(client: McpClient): boolean {
+    return this.clients.get(client.key) === client && !this.stopped.has(client.key);
   }
 
   /** 新通知立即读取；临时错误按退避间隔补读，读取期间收到的新通知再排一次。 */
@@ -110,17 +116,17 @@ export class ServiceRegistry {
     this.pendingRefresh.add(client);
     this.reloadPromise = this.reloadPromise.catch(() => undefined).then(async () => {
       this.pendingRefresh.delete(client);
-      if (!this.transparentCatalog || this.clients.get(client.key) !== client || this.stopped.has(client.key)) return;
+      if (!this.canRefresh(client)) return;
       const snapshot = this.requireService(client.key);
-      if (!client.isConnected || (!client.cachedMetadata && snapshot.metadata.refreshedAt !== null)) {
+      if (!client.cachedMetadata && snapshot.metadata.refreshedAt !== null) {
         snapshot.metadata = emptyMetadata();
         this.markServiceUnavailable(client.key, client.unavailableMessage ?? "下游连接已关闭", client.restartCount);
         this.publishToolCatalog();
-        if (client.isUnavailable) return;
-        if (retryMs === 0 && !client.isConnected) {
-          this.scheduleToolRefresh(client, 1000);
-          return;
-        }
+      }
+      if (!client.canRetryMetadata) return;
+      if (retryMs === 0 && !client.isConnected) {
+        this.scheduleToolRefresh(client);
+        return;
       }
       try {
         const metadata = await client.getMetadata();
@@ -130,16 +136,26 @@ export class ServiceRegistry {
         this.publishToolCatalog();
       } catch (error) {
         this.logger.warn("downstream.tools_refresh_failed", { serviceId: client.key, message: String(error) });
-        if (this.clients.get(client.key) === client) {
-          this.scheduleToolRefresh(client, retryMs ? Math.min(retryMs * 2, 30_000) : 1000);
+        if (this.canRefresh(client)) {
+          if (!client.cachedMetadata) {
+            snapshot.metadata = emptyMetadata();
+            this.markServiceUnavailable(client.key, error instanceof Error ? error.message : String(error), client.restartCount);
+            this.publishToolCatalog();
+          }
+          this.scheduleToolRefresh(client, retryMs);
         }
       }
     });
   }
 
   /** 重载和通知共用重试计时器，后续通知仍可提前触发补读。 */
-  private scheduleToolRefresh(client: McpClient, delayMs: number): void {
-    if (client.isUnavailable || this.pendingRefresh.has(client) || this.refreshRetries.has(client)) return;
+  private scheduleToolRefresh(client: McpClient, previousDelayMs = 0): void {
+    if (!this.canRefresh(client) || !client.canRetryMetadata
+      || this.pendingRefresh.has(client) || this.refreshRetries.has(client)) return;
+    // 握手成功但读取目录时断开也会触发通知，不能因此把累计退避重置为一秒。
+    const delayMs = Math.min(30_000, client instanceof StreamableHttpClient
+      ? 1000 * 2 ** Math.max(0, client.restartCount - 1)
+      : Math.max(1000, previousDelayMs * 2));
     const timer = setTimeout(() => this.queueToolRefresh(client, delayMs), delayMs);
     this.refreshRetries.set(client, timer.unref());
   }
@@ -176,6 +192,7 @@ export class ServiceRegistry {
       try {
         this.stopped.add(serviceId);
         await current?.dispose();
+        snapshot.metadata = emptyMetadata();
         snapshot.runtime.available = false;
         snapshot.runtime.lastError = null;
         if (action === "stop") return;
@@ -188,7 +205,9 @@ export class ServiceRegistry {
       } catch (error) {
         snapshot.metadata = { ...snapshot.metadata, tools: [] };
         const message = error instanceof Error ? error.message : String(error);
-        this.markServiceUnavailable(serviceId, message, this.clients.get(serviceId)?.restartCount ?? 0);
+        const failed = this.clients.get(serviceId);
+        this.markServiceUnavailable(serviceId, message, failed?.restartCount ?? 0);
+        if (failed instanceof StreamableHttpClient) this.scheduleToolRefresh(failed);
         throw error;
       } finally {
         this.transitions.delete(serviceId);
@@ -269,10 +288,10 @@ export class ServiceRegistry {
       this.snapshots = nextSnapshots;
       this.clients = nextClients;
       this.publishToolCatalog(catalog);
-      if (catalog) {
-        for (const [id, snapshot] of nextSnapshots) {
-          if (snapshot.runtime.lastError !== null) this.scheduleToolRefresh(nextClients.get(id)!, 1000);
-        }
+      for (const [id, snapshot] of nextSnapshots) {
+        const client = nextClients.get(id)!;
+        this.cancelRefreshRetry(client);
+        if (snapshot.runtime.lastError !== null) this.scheduleToolRefresh(client);
       }
       await disposeRemovedClients(previousClients, nextClients);
 
