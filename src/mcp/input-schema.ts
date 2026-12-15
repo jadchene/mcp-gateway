@@ -99,6 +99,9 @@ function describeInvalid(value: unknown, schema: JsonObject): string {
     if (choice.type === "string" && choice.pattern === "\\S") {
       return "non-blank string";
     }
+    if (choice.type === "integer" && typeof choice.minimum === "number" && typeof choice.maximum === "number") {
+      return `integer from ${choice.minimum} to ${choice.maximum}`;
+    }
     if (choice.type === "array") {
       return `${choice.minItems ? "non-empty " : ""}${choice.uniqueItems ? "unique " : ""}string array`;
     }

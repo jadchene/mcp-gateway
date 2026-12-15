@@ -271,14 +271,25 @@ for (const codexAutoReview of [undefined, false]) {
 
 for (const downstreamVersion of ["2026-07-28", "2025-11-25", "2025-06-18"] as const) {
   for (const upstreamVersion of ["2026-07-28", "2025-11-25", "2025-06-18"] as const) {
-    test(`${upstreamVersion} gateway forwards original client identity to ${downstreamVersion}`, async () => {
+    test(`${upstreamVersion} → ${downstreamVersion} 透传客户端身份和本次请求的自定义元数据`, async () => {
       const run = async ({ client }: { client: Client }): Promise<void> => {
-        const result = await client.callTool({ name: "gateway_call_tool", arguments: {
+        const call = { name: "gateway_call_tool", arguments: {
           serviceId: "downstream",
           toolName: downstreamVersion === "2026-07-28" ? "needs_approval" : "mcp_2025_approval",
-          arguments: { operation: "inspect-client-info" }
-        } }) as CallToolResult;
-        assert.deepEqual(result.structuredContent, { clientInfo: { name: "codex-mcp-client", version: "1.0.0" } });
+          arguments: { operation: "inspect-meta" }
+        } };
+        const extensions = {
+          threadId: "A", sessionId: "s", windowId: "w", itemId: "i", callId: "c",
+          "x-codex-turn-metadata": "{\"turn_id\":\"turn-a\"}",
+          "com.example.mcp/data": { nested: [true, null, 3], progressToken: "nested" }
+        };
+        const result = await client.callTool({ ...call, _meta: {
+          ...extensions, progressToken: "upstream", traceparent: "trace", tracestate: "state", baggage: "private",
+          "io.modelcontextprotocol/subscriptionId": "sid", "com.mcp.tools/data": "reserved"
+        } });
+        const clientInfo = { name: "codex-mcp-client", version: "1.0.0" };
+        assert.deepEqual(result.structuredContent, { clientInfo, meta: extensions });
+        assert.deepEqual((await client.callTool(call)).structuredContent, { clientInfo, meta: {} });
       };
       if (upstreamVersion === "2026-07-28") {
         await withProxy(run, () => undefined, downstreamVersion, [], [], "codex-mcp-client", false);
@@ -288,6 +299,24 @@ for (const downstreamVersion of ["2026-07-28", "2025-11-25", "2025-06-18"] as co
     });
   }
 }
+
+test("透明独占工具确认后只转发续调的元数据，不泄露网关审批与锁状态", async () => {
+  await withProxy(async ({ client }) => {
+    const owner = { threadId: "owner" };
+    const lock = await client.callTool({ name: "gateway_try_lock", arguments: { serviceId: "downstream" }, _meta: owner });
+    assert.notEqual(lock.isError, true);
+    const call = { name: "downstream__needs_approval", arguments: { operation: "inspect-meta" } };
+    const first = await client.request({
+      method: "tools/call", params: { ...call, _meta: { ...owner, initial: true } }
+    }, { allowInputRequired: true });
+    assert.ok(isInputRequiredResult(first));
+    const meta = { ...owner, callId: "retry" };
+    const second = await client.callTool({
+      ...call, _meta: meta, requestState: first.requestState, inputResponses: { confirm: { action: "accept", content: {} } }
+    } as CallToolRequestParams);
+    assert.deepEqual(second.structuredContent, { clientInfo: { name: "proxy-test", version: "1.0.0" }, meta });
+  }, () => undefined, "2026-07-28", ["needs_approval"], [], "proxy-test", false, { transparentTools: true, exclusive: true });
+});
 
 /** 核对实际经过 SDK 和传输层的审批请求，而非仅检查构造函数。 */
 function assertApprovalRequest(
@@ -650,7 +679,8 @@ async function withProxy(
   confirmationRequiredTools: string[] = [],
   disabledTools: string[] = [],
   clientName = "proxy-test",
-  codexAutoReview?: boolean
+  codexAutoReview?: boolean,
+  options: { transparentTools?: boolean; exclusive?: boolean } = {}
 ): Promise<void> {
   const downstream = downstreamProtocolVersion === "2026-07-28"
     ? await startDownstream(onDownstreamCancelled)
@@ -658,10 +688,12 @@ async function withProxy(
   const tempDirectory = await mkdtemp(join(tmpdir(), "mcp-gateway-proxy-"));
   const configPath = join(tempDirectory, "config.json");
   await writeFile(configPath, JSON.stringify({
+    transparentTools: options.transparentTools,
     services: [
       {
         serviceId: "downstream",
         name: "Downstream",
+        exclusive: options.exclusive,
         confirmationRequiredTools,
         disabledTools,
         ...(codexAutoReview === undefined ? {} : { codexAutoReview }),
@@ -825,10 +857,11 @@ async function startDownstream(
       "needs_approval",
       { inputSchema: z.object({ operation: z.string(), targetAutoReview: z.boolean().optional() }) },
       async ({ operation, targetAutoReview }, context) => {
-        if (operation === "inspect-client-info") {
+        if (operation === "inspect-meta") {
+          const { [CLIENT_INFO_META_KEY]: clientInfo, ...meta } = context.mcpReq._meta ?? {};
           return { content: [], structuredContent: {
-            clientInfo: (context.mcpReq.envelope as Record<string, unknown> | undefined)?.[CLIENT_INFO_META_KEY]
-              ?? context.mcpReq._meta?.[CLIENT_INFO_META_KEY]
+            clientInfo: (context.mcpReq.envelope as Record<string, unknown> | undefined)?.[CLIENT_INFO_META_KEY] ?? clientInfo,
+            meta, requestState: context.mcpReq.requestState<string>(), inputResponses: context.mcpReq.inputResponses
           } };
         }
         const response = context.mcpReq.inputResponses?.confirm as { action?: string } | undefined;

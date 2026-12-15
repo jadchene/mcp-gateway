@@ -193,6 +193,32 @@ test("ToolConfirmationInterceptor preserves approval across downstream input-req
   assert.equal(calls, 2);
 });
 
+test("网关确认通过后，下游无状态表单续调无需再次确认", async () => {
+  const interceptor = new ToolConfirmationInterceptor();
+  const first = await interceptor.execute("demo", "edit", {}, { clientCapabilities: FORM_CAPABILITIES },
+    async () => assert.fail("未经确认不应调用下游"));
+  assert.ok(typeof first.requestState === "string");
+  const prompt = await interceptor.execute("demo", "edit", {}, {
+    requestState: first.requestState, inputResponses: { confirm: { action: "accept", content: {} } }
+  }, async () => ({
+    resultType: "input_required",
+    inputRequests: { choice: {
+      method: "elicitation/create",
+      params: { mode: "form", message: "Choose", requestedSchema: { type: "object", properties: { answer: { type: "integer" } } } }
+    } }
+  }));
+  assert.ok(typeof prompt.requestState === "string");
+  const inputResponses = { choice: { action: "accept", content: { answer: 1 } } };
+  const result = await interceptor.execute("demo", "edit", {}, {
+    requestState: prompt.requestState, inputResponses
+  }, async ctx => {
+    assert.equal(ctx.requestState, undefined);
+    assert.deepEqual(ctx.inputResponses, inputResponses);
+    return { content: [] };
+  });
+  assert.deepEqual(result, { content: [] });
+});
+
 test("ToolConfirmationInterceptor bounds parked confirmation state", async () => {
   const interceptor = new ToolConfirmationInterceptor({ maxStates: 1 });
   const first = await interceptor.execute(

@@ -507,7 +507,7 @@ const setSsl = async (enabled) => {
               pick(
                 base,
                 project === 'gateway'
-                  ? ['codexAutoReview']
+                  ? ['codexAutoReview', 'exclusive', ...(modelValue.exclusive ? ['lockIdleTimeoutSeconds'] : [])]
                   : project === 'ssh'
                     ? ['readOnly', 'codexAutoReview', 'dangerMode']
                     : ['readonly', 'codexAutoReview', 'dangerMode'],
@@ -517,6 +517,8 @@ const setSsl = async (enabled) => {
                   readOnly: '仅允许读取操作',
                   readonly: '仅允许读取操作',
                   codexAutoReview: '启用 Codex 自动审批策略',
+                  exclusive: '调用前须通过 gateway_try_lock 获取锁，客户端须提供 _meta.threadId',
+                  lockIdleTimeoutSeconds: '从获取锁或最后一次调用结束后开始计时，执行期间不释放',
                   dangerMode: '跳过操作审批与只读限制，请谨慎开启',
                 }[field.key],
               }))

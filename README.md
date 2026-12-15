@@ -2,15 +2,9 @@ English | [简体中文](./README_zh.md)
 
 # MCP Gateway
 
-## Introduction
-
-MCP Gateway puts multiple MCP services behind one endpoint. By default, an agent sees up to six routing tools and looks up downstream tools as needed. Clients with tool search can opt into transparent aggregation for direct calls.
-
-Supports stdio and Streamable HTTP with MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`. Legacy `/sse` endpoints are unsupported.
+Discover and call tools from multiple MCP services through one endpoint. Supports stdio and Streamable HTTP with MCP `2026-07-28`, `2025-11-25`, and `2025-06-18`. Legacy `/sse` endpoints are unsupported.
 
 ## Quick Start
-
-### Install
 
 Requires Node.js 24 or later.
 
@@ -18,70 +12,7 @@ Requires Node.js 24 or later.
 npm install -g @jadchene/mcp-gateway-service
 ```
 
-Create `config.json` using the [configuration example](#config-file). Replace the downstream command, arguments, and paths with those of an installed MCP server.
-
-### Stdio
-
-The agent starts the gateway process, so no separate startup command is needed.
-
-Codex:
-
-```bash
-codex mcp add gateway -- mcp-gateway-service --config /absolute/path/config.json
-```
-
-Claude Code:
-
-```bash
-claude mcp add gateway -- mcp-gateway-service --config /absolute/path/config.json
-```
-
-Replace `/absolute/path/config.json` with the file you created. On Windows, a path such as `C:/mcp/gateway/config.json` works. Absolute paths avoid depending on the client's working directory.
-
-### Streamable HTTP
-
-Start the gateway:
-
-```bash
-mcp-gateway-service --http --config ./config.json
-```
-
-The default endpoint is `http://127.0.0.1:3000/mcp`.
-HTTP hides `gateway_manage_service` by default. Binding to a non-loopback address requires a bearer token. The gateway reads it from `MCP_GATEWAY_AUTH_TOKEN` by default. Use `--auth-token-env <name>` to select a different environment variable.
-
-Codex:
-
-```bash
-codex mcp add gateway --url http://127.0.0.1:3000/mcp
-```
-
-Claude Code:
-
-```bash
-claude mcp add --transport http gateway http://127.0.0.1:3000/mcp
-```
-
-## Configuration and Tools
-
-### CLI Options
-
-| Option | Description | Default |
-| --- | --- | --- |
-| `--config <path>` | Config file path. | `MCP_GATEWAY_CONFIG`, then `./config.json` |
-| `--http` | Enables the Streamable HTTP endpoint. | Disabled |
-| `--host <host>` | HTTP bind address. | `127.0.0.1` |
-| `--port <port>` | HTTP port. | `3000` |
-| `--path <path>` | HTTP endpoint path. | `/mcp` |
-| `--auth-token-env <name>` | Environment variable containing the HTTP bearer token. | `MCP_GATEWAY_AUTH_TOKEN` |
-| `--http-admin-tools` | Exposes `gateway_manage_service` over authenticated HTTP. | Disabled |
-| `--max-concurrent-requests <n>` | Limits in-flight HTTP requests and open notification streams separately. Each pool allows up to this many. | `64` |
-| `--max-request-body-bytes <n>` | Rejects HTTP request bodies above this byte limit; maximum configurable value is 64 MiB. | `16777216` (16 MiB) |
-| `--max-legacy-sessions <n>` | Bounds retained stateful legacy HTTP sessions. | `256` |
-| `--version`, `-v` | Prints the installed version. | — |
-
-Stdio remains available when `--http` is enabled.
-
-### Config File
+Create `config.json` and replace `your-mcp-service` with the command for an installed downstream server. See [config.example.json](./config.example.json) for additional options and an HTTP example.
 
 ```json
 {
@@ -89,98 +20,110 @@ Stdio remains available when `--http` is enabled.
     {
       "serviceId": "local-tools",
       "name": "Local Tools",
-      "description": "Local MCP service",
-      "transport": {
-        "type": "stdio",
-        "command": "your-mcp-service",
-        "args": [
-          "--config",
-          "/absolute/path/service/config.json"
-        ]
-      }
+      "transport": { "type": "stdio", "command": "your-mcp-service" }
     }
   ]
 }
 ```
 
-See [config.example.json](config.example.json) for an HTTP downstream service and additional settings.
+### Stdio
 
-| Setting | Usage |
+The client starts the gateway. Run the command for your client with an absolute config path, such as `C:/mcp/gateway/config.json` on Windows.
+
+```bash
+# Codex
+codex mcp add gateway -- mcp-gateway-service --config /absolute/path/config.json
+
+# Claude Code
+claude mcp add gateway -- mcp-gateway-service --config /absolute/path/config.json
+```
+
+### Streamable HTTP
+
+To share one gateway across clients, start the server once and connect each client to it.
+
+```bash
+mcp-gateway-service --http --config ./config.json
+```
+
+In another terminal, run the command for your client.
+
+```bash
+# Codex
+codex mcp add gateway --url http://127.0.0.1:3000/mcp
+
+# Claude Code
+claude mcp add --transport http gateway http://127.0.0.1:3000/mcp
+```
+
+Binding to a non-loopback address requires a bearer token. The gateway reads `MCP_GATEWAY_AUTH_TOKEN` by default.
+
+## Gateway Tools
+
+- **Routing (default)** — Call downstream tools on demand with `gateway_call_tool`.
+- **Transparent** — Set `"transparentTools": true` at the top level to search and call downstream tools directly.
+
+Use `gateway_list_services` to check services and the current mode, or `gateway_get_service` for one service's status. See the [MCP Gateway Skill](./skills/mcp-gateway/SKILL.md) for discovery and calling instructions.
+
+Both modes forward `clientInfo` and custom `params._meta` fields such as `threadId` to downstream services, including remote HTTP servers. Connect only to trusted services.
+
+## Config File
+
+The gateway reloads saved changes automatically and keeps the last valid configuration if a reload fails.
+
+| Service field | Usage |
 | --- | --- |
-| `serviceId` | Unique identifier for each service. |
-| `confirmationRequiredTools` | Requires confirmation for matching downstream tool names. Patterns match the full original name, are case-sensitive, and support `*` for any number of characters and `?` for one. |
-| `disabledTools` | Uses the same patterns to hide and block tools; takes precedence over confirmation rules. |
+| `serviceId` | Unique service ID. |
+| `confirmationRequiredTools` | Require confirmation for matching tool names. Matches are case-sensitive. `*` matches any number of characters and `?` matches one. |
+| `disabledTools` | Hide and block tools using the same patterns. Takes precedence over confirmation rules. |
 | `transport.cwd`, `transport.args` | Prefer absolute paths. Relative working directories resolve from the gateway process directory. |
-| `transport.env`, `transport.envAllowlist` | Supply variable values or allow named variables through. Custom variables are not inherited unless allowed; `inheritEnv: true` inherits the full environment. Config strings do not expand `${VAR}`. |
-| `logging.path`, `logging.maxBytes` | Log paths resolve from the config directory; logs rotate at the configured size. |
+| `transport.env`, `transport.envAllowlist` | Set values or allow named variables through. `transport.inheritEnv: true` inherits the full environment. Config strings do not expand `${VAR}`. |
 
-The gateway reloads the file automatically and keeps the last valid configuration if a reload fails.
+For Codex automatic review of gateway confirmations, set `"codexAutoReview": true` on the service and start Codex with `codex -c approvals_reviewer=auto_review`. Configure downstream approvals separately.
 
-### Downstream disconnects and recovery
+### Exclusive services
 
-The gateway checks each connected HTTP downstream every 10 seconds, even when idle. Each check times out after 5 seconds. It uses `server/discover` for MCP `2026-07-28` and `ping` for older versions. After two consecutive failed checks, the gateway marks the service offline and withdraws its tools.
+Services are shared by default. Add these fields to a service to limit access to one session at a time. Locks apply to one `serviceId` within one gateway process.
 
-If an HTTP downstream starts late or the gateway detects a lost connection, it retries after 1, 2, 4, 8 and 16 seconds, then every 30 seconds. When a stdio process exits, the gateway withdraws its tools on the close event and schedules a restart. Each stdio client allows up to three automatic restarts. Exit events cannot detect a process that is still running but unresponsive.
-
-Both modes refresh the tool list on recovery. Transparent mode notifies subscribed clients when tools are withdrawn and when they return. The gateway never replays failed tool calls.
-
-Disconnecting, disabling or removing the service stops retries. HTTP 400, 401 and 403 responses pause automatic retries unless the gateway recognizes an expired session. Check the URL and credentials, then save the configuration or connect manually on the service status page.
-
-### Gateway Tools
-
-To enable transparent aggregation, set `"transparentTools": true` at the top level of the config file or turn on **透明聚合模式** under **通用设置** in the Web UI and save. The default is `false`.
-
-Reuse a known `serviceId`. A matching published tool can be called directly. If the service ID or mode is unclear, `gateway_list_services` returns enabled services and the current `transparentTools` flag.
-
-- **Transparent (`true`)** — Search by `serviceId` and action keywords (for example, `database list tables`) and call the matching gateway tool with its own arguments.
-- **Routing (`false`)** — Call `gateway_call_tool` with `serviceId`, `toolName`, and `arguments`. Use `gateway_list_tools` to find missing tool names and `gateway_get_tool_schema` for unfamiliar arguments. Pass `{}` when the tool takes no parameters.
-
-| Gateway tool | Mode | Description |
-| --- | --- | --- |
-| `gateway_list_services` | Both | Returns the current mode and enabled services. Filter by identifier, description, or availability. |
-| `gateway_get_service` | Both | Shows one service's connection state, protocol revision, server identity, and recent error. |
-| `gateway_manage_service` | Both | Reconnects, enables, or disables a service. HTTP requires `--http-admin-tools` and a bearer token. |
-| `gateway_list_tools` | Routing | Searches a service's tools by name or description and can include schemas. |
-| `gateway_get_tool_schema` | Routing | Returns schemas for exact tool names. |
-| `gateway_call_tool` | Routing | Calls one downstream tool and returns its MCP result. |
-
-In transparent mode, schema loading and token usage depend on the client.
-
-The gateway notifies listening clients when its tool catalog changes. If Codex still shows stale tools, reload MCP and open a new thread.
-
-Manual approvals require a client that supports interactive confirmation. To enable Codex automatic review for gateway confirmations, set `"codexAutoReview": true` on the service and start Codex with `codex -c approvals_reviewer=auto_review`. Configure downstream approvals separately.
-
-Agents with Skills support can use the included [MCP Gateway Skill](./skills/mcp-gateway/SKILL.md) for the discovery and calling workflow.
-
-## Development
-
-```bash
-git clone https://github.com/jadchene/mcp-gateway.git
-cd mcp-gateway
-npm install
-npm run verify
+```json
+{
+  "exclusive": true,
+  "lockIdleTimeoutSeconds": 300
+}
 ```
 
-Create `config.json` as shown above, then start the development service:
+The client must supply a unique, stable `params._meta.threadId` per session. Acquire the lock with `gateway_try_lock` before the task and release it with `gateway_release_lock` afterward. Locks expire after 300 idle seconds by default. Active calls do not count as idle.
+
+### Web configuration
 
 ```bash
-npm run dev -- --config ./config.json
-```
-
-`npm run verify` builds the service. Run the compiled output with `npm start -- --config ./config.json`.
-
-## Web configuration
-
-Disabled by default. Web binds only to `127.0.0.1`, needs no token, and uses a separate port from MCP communication.
-
-```sh
 mcp-gateway-service --config ./config.json --web --web-port 3100
 ```
 
-Open the printed URL and click **Save configuration** to apply edits. You can also set `"web": { "enabled": true, "port": 3100 }` in the config file. The `--web` and `--no-web` flags take precedence. Restart the gateway after changing the Web port or enablement setting.
+The Web UI is off by default, binds only to `127.0.0.1`, and requires no token. `--web` and `--no-web` override `web.enabled`. Restart the gateway after changing the port or turning the UI on or off.
 
-Use **Service status** to start or stop stdio processes, or connect or disconnect HTTP services. A manual stop lasts until the gateway restarts. Set a service's `webUrl` to open its own configuration page.
+### CLI Options
 
-## License
+| Option | Usage | Default |
+| --- | --- | --- |
+| `--config <path>` | Config file | `MCP_GATEWAY_CONFIG`, then `./config.json` |
+| `--http` | Enable HTTP alongside stdio | Off |
+| `--host`, `--port`, `--path` | HTTP address, port, and path | `127.0.0.1`, `3000`, `/mcp` |
+| `--auth-token-env <name>` | Bearer token environment variable | `MCP_GATEWAY_AUTH_TOKEN` |
+| `--http-admin-tools` | Expose the management tool over HTTP. Requires a bearer token. | Off |
+| `--max-concurrent-requests <n>` | Separate limits for ordinary requests, notification streams, and lock waits | `64` each |
+| `--max-request-body-bytes <n>` | Request body size in bytes, up to 64 MiB | `16777216` (16 MiB) |
+| `--max-legacy-sessions <n>` | Legacy HTTP session limit | `256` |
+| `--version`, `-v` | Show the installed version | — |
+
+## Downstream disconnects and recovery
+
+- **Missing tools** — The gateway retries HTTP connections automatically. For stdio, it attempts up to three restarts after a process exits. It republishes tools on recovery without replaying failed calls. If Codex still lists stale tools, reload MCP and start a new thread.
+- **Connection rejected** — Check the URL and credentials, then save the config or connect manually under **服务状态**.
+- **Unknown execution status** — Verify that the downstream operation has stopped, then restart or reconnect the service under **服务状态**. If the Web UI is disabled, restart the gateway. Calling `gateway_manage_service` with `reconnect` leaves the suspension in place.
+
+## Development
+
+Run `npm install` and `npm run verify` in the repository root. Start the development server with `npm run dev -- --config ./config.json`.
 
 [MIT](./LICENSE)

@@ -138,6 +138,8 @@ export const configSchema = (project: Project): Field => {
           description: string("描述"),
           enable: bool("启用", true),
           webUrl: string("Web 配置地址"),
+          exclusive: bool("会话独占"),
+          lockIdleTimeoutSeconds: number("空闲自动释放（秒）", 1, 86400, 300),
           codexAutoReview: bool("Codex 自动审批"),
           callTimeoutMs: number("调用超时（毫秒）", 1, 86400000),
           confirmationRequiredTools: strings("需要确认的工具"),

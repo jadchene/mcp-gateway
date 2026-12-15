@@ -98,6 +98,10 @@ export interface ServiceConfig {
    * Indicates whether the service should be loaded by the gateway.
    */
   enable: boolean;
+  /** 开启后仅允许持锁的上游会话调用下游工具。 */
+  exclusive?: boolean;
+  /** 从最后一次调用结束起计算的空闲释放秒数。 */
+  lockIdleTimeoutSeconds?: number;
   /**
    * Provides a display name for operators and clients.
    */

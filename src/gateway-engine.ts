@@ -4,7 +4,8 @@ import type { DownstreamCallContext, DownstreamToolResult } from "./mcp/client-t
 import { ToolConfirmationInterceptor } from "./mcp/tool-confirmation.ts";
 import { withCodexApprovalMeta } from "./mcp/codex-approval.ts";
 import { matchesAnyToolNamePattern } from "./tool-name-pattern.ts";
-import type { JsonObject, ServiceRuntimeSnapshot } from "./types.ts";
+import { MAX_WAIT_SECONDS } from "./service-lock.ts";
+import type { JsonObject, ServiceConfig, ServiceRuntimeSnapshot } from "./types.ts";
 
 /**
  * Handles MCP JSON-RPC requests independently of the outer transport.
@@ -74,6 +75,14 @@ export class McpGatewayEngine {
         return this.getToolSchema(args);
       case "gateway_manage_service":
         return this.manageService(args);
+      case "gateway_try_lock":
+      case "gateway_release_lock": {
+        const serviceId = requireString(args.serviceId, "The 'serviceId' argument must be a string.");
+        const lock = this.registry.getServiceLock(serviceId);
+        return successContent(toolName === "gateway_try_lock"
+          ? await lock.tryLock(context, args.waitSeconds ?? 0)
+          : lock.release(context));
+      }
       case "gateway_call_tool":
         return this.callDownstreamTool(args, context);
       default:
@@ -116,6 +125,7 @@ export class McpGatewayEngine {
 
     return successContent({
       serviceId: snapshot.config.serviceId,
+      ...(snapshot.config.exclusive ? { exclusive: true } : {}),
       name: snapshot.config.name,
       description: snapshot.config.description ?? null,
       available: snapshot.runtime.available,
@@ -194,20 +204,32 @@ export class McpGatewayEngine {
     const toolArgs = toObject(args.arguments, "The 'arguments' field must be an object.");
     const snapshot = this.registry.getService(serviceId);
 
+    const invoke = (callContext: DownstreamCallContext) =>
+      this.invokeTool(serviceId, toolName, toolArgs, callContext, snapshot?.config);
+    return snapshot?.config.exclusive
+      ? this.registry.getServiceLock(serviceId).run(context, invoke)
+      : invoke(context);
+  }
+
+  /** 透明和路由模式在锁检查后共用确认与转发流程。 */
+  private async invokeTool(
+    serviceId: string, toolName: string, toolArgs: JsonObject, context: DownstreamCallContext,
+    config: ServiceConfig | undefined
+  ): Promise<DownstreamToolResult> {
     const invoke = async (callContext: DownstreamCallContext): Promise<DownstreamToolResult> => {
       const call = await this.registry.callTool(serviceId, toolName, toolArgs, callContext);
       return call.result;
     };
-    if (matchesAnyToolNamePattern(toolName, snapshot?.config.disabledTools)) {
+    if (matchesAnyToolNamePattern(toolName, config?.disabledTools)) {
       throw new Error(`Tool '${toolName}' in service '${serviceId}' is disabled by gateway configuration.`);
     }
     if (
       this.toolConfirmation.handlesState(context.requestState)
-      || matchesAnyToolNamePattern(toolName, snapshot?.config.confirmationRequiredTools)
+      || matchesAnyToolNamePattern(toolName, config?.confirmationRequiredTools)
     ) {
       return this.toolConfirmation.execute(serviceId, toolName, toolArgs, context, invoke, (params) => withCodexApprovalMeta(
-        params, context.clientInfo, toolName, toolArgs, serviceId, snapshot?.config.name,
-        snapshot?.config.codexAutoReview === true
+        params, context.clientInfo, toolName, toolArgs, serviceId, config?.name,
+        config?.codexAutoReview === true
       ));
     }
     return invoke(context);
@@ -255,6 +277,30 @@ export function buildGatewayTools(options: { includeAdminTools?: boolean } = {})
         serviceId: stringSchema("Exact, case-sensitive downstream service ID.")
       }),
       outputSchema: outputSchemas.getService
+    },
+    {
+      name: "gateway_try_lock",
+      description: "Acquire an exclusive service before its first call. Requires client _meta.threadId. Busy or timeout returns an error. Repeating renews the lock. Release once in finally with gateway_release_lock.",
+      inputSchema: objectSchema(["serviceId"], {
+        serviceId: stringSchema("Exact service ID with exclusive mode enabled."),
+        waitSeconds: {
+          type: "integer", minimum: 0, maximum: MAX_WAIT_SECONDS,
+          description: "Maximum seconds to wait. Omit or use 0 to try immediately."
+        }
+      }),
+      outputSchema: objectSchema(["serviceId", "acquired", "idleTimeoutSeconds"], {
+        serviceId: { type: "string" }, acquired: { type: "boolean" }, idleTimeoutSeconds: { type: "integer" }
+      })
+    },
+    {
+      name: "gateway_release_lock",
+      description: "Release this session's exclusive service after all its calls finish, including on task failure. Requires the same _meta.threadId.",
+      inputSchema: objectSchema(["serviceId"], {
+        serviceId: stringSchema("Exact service ID acquired with gateway_try_lock.")
+      }),
+      outputSchema: objectSchema(["serviceId", "released"], {
+        serviceId: { type: "string" }, released: { type: "boolean" }
+      })
     },
     {
       name: "gateway_list_tools",
@@ -352,6 +398,7 @@ interface GatewayToolDefinition {
 function formatServiceSummary(snapshot: ServiceRuntimeSnapshot): JsonObject {
   return {
     serviceId: snapshot.config.serviceId,
+    ...(snapshot.config.exclusive ? { exclusive: true } : {}),
     description: snapshot.config.description ?? null,
     available: snapshot.runtime.available
   };
@@ -386,6 +433,7 @@ function buildGatewayOutputSchemas(): Record<"listServices" | "getService" | "li
   const nullableString = nullableSchema({ type: "string" });
   const nullableObject = nullableSchema({ type: "object" });
   const nullableToolSchema = nullableSchema({ type: "object" });
+  const exclusive = { type: "boolean", description: "If true, acquire gateway_try_lock before calling downstream tools and release with gateway_release_lock." };
 
   return {
     listServices: objectSchema(["transparentTools", "services"], {
@@ -394,6 +442,7 @@ function buildGatewayOutputSchemas(): Record<"listServices" | "getService" | "li
         type: "array",
         items: objectSchema(["serviceId", "description", "available"], {
           serviceId: { type: "string" },
+          exclusive,
           description: nullableString,
           available: { type: "boolean" }
         })
@@ -411,6 +460,7 @@ function buildGatewayOutputSchemas(): Record<"listServices" | "getService" | "li
     ], {
       serviceId: { type: "string" },
       name: { type: "string" },
+      exclusive,
       description: nullableString,
       available: { type: "boolean" },
       lastError: nullableString,

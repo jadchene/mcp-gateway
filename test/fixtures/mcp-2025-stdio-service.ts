@@ -58,10 +58,11 @@ server.registerTool(
   "mcp_2025_approval",
   { inputSchema: z.object({ operation: z.string() }) },
   async ({ operation }, context) => {
-    if (operation === "inspect-client-info") {
+    if (operation === "inspect-meta") {
+      const { [CLIENT_INFO_META_KEY]: clientInfo, ...meta } = context.mcpReq._meta ?? {};
       return { content: [], structuredContent: {
-        clientInfo: (context.mcpReq.envelope as Record<string, unknown> | undefined)?.[CLIENT_INFO_META_KEY]
-          ?? context.mcpReq._meta?.[CLIENT_INFO_META_KEY]
+        clientInfo: (context.mcpReq.envelope as Record<string, unknown> | undefined)?.[CLIENT_INFO_META_KEY] ?? clientInfo,
+        meta
       } };
     }
     const response = context.mcpReq.inputResponses?.confirm as { action?: string } | undefined;

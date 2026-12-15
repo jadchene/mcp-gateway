@@ -10,6 +10,14 @@ import type { ServiceConfig, ServiceMetadata, ToolDefinition } from "../types.ts
  * Carries request-scoped modern MCP context through the gateway proxy.
  */
 export interface DownstreamCallContext {
+  /** 当前 tools/call 的原始请求元数据，发送前过滤协议保留字段。 */
+  requestMeta?: Record<string, unknown>;
+  /** 仅来自上游请求的 _meta.threadId，用于网关内部的会话独占检查。 */
+  threadId?: string;
+  /** 持锁周期结束时取消仍在等待表单回复的旧协议调用。 */
+  lockSignal?: AbortSignal;
+  /** 仅在已发出调用但无法确认下游执行结束时通知注册表。 */
+  onExecutionUnknown?: () => void;
   /**
    * Cancels only the active downstream call.
    */
@@ -51,6 +59,8 @@ export interface McpClient {
   readonly isConnected: boolean;
   /** 当前连接最近一次读成功的目录，连接关闭即清除。 */
   readonly cachedMetadata: ServiceMetadata | null;
+  /** 热开启独占时取消挂起的旧协议表单，返回对应下游调用的结束通知。 */
+  cancelParkedForm(): Promise<void> | undefined;
   /** 允许已显式停止的客户端重新建立连接。 */
   activate(): void;
   /** 目录订阅与断线处理分开，路由模式可只监听断线。 */

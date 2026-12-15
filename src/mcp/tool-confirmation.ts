@@ -49,7 +49,7 @@ export class ToolConfirmationInterceptor {
     const requestState = context.requestState;
     if (requestState?.startsWith(APPROVED_STATE_PREFIX)) {
       const approved = this.consumeState(this.approvedContinuations, requestState, serviceId, toolName, args);
-      if (!approved?.downstreamRequestState) {
+      if (!approved) {
         throw new Error("Tool confirmation state is invalid or has expired.");
       }
       return this.invokeReserved(
@@ -77,7 +77,7 @@ export class ToolConfirmationInterceptor {
     if (this.stateCount() >= this.maxStates) {
       throw new Error(`Tool confirmation state capacity of ${this.maxStates} has been reached.`);
     }
-    const state = this.createState(serviceId, toolName, args);
+    const state = this.createState(serviceId, toolName, args, context.lockSignal);
     this.pending.set(state.requestState, state);
     return buildConfirmationRequest(state, decorateConfirmation);
   }
@@ -141,11 +141,13 @@ export class ToolConfirmationInterceptor {
     invoke: (context: DownstreamCallContext) => Promise<DownstreamToolResult>
   ): Promise<DownstreamToolResult> {
     const result = await invoke(context);
-    if (isInputRequiredResult(result) && typeof result.requestState === "string") {
+    // 下游未提供状态时仍需记住网关审批已通过，续调只转发下游所需的输入。
+    if (isInputRequiredResult(result)) {
       const state = this.createState(
         serviceId,
         toolName,
         args,
+        context.lockSignal,
         `${APPROVED_STATE_PREFIX}${randomUUID()}`,
         result.requestState
       );
@@ -162,22 +164,28 @@ export class ToolConfirmationInterceptor {
     serviceId: string,
     toolName: string,
     args: Record<string, unknown>,
+    lockSignal: AbortSignal | undefined,
     requestState = `${CONFIRMATION_STATE_PREFIX}${randomUUID()}`,
     downstreamRequestState?: string
   ): InvocationState {
-    const state: InvocationState = {
+    lockSignal?.throwIfAborted();
+    // 超时、锁交接、正常消费共用清理路径，避免失效审批持续占用全局名额。
+    const cleanup = () => {
+      this.pending.delete(requestState);
+      this.approvedContinuations.delete(requestState);
+      clearTimeout(timer);
+      lockSignal?.removeEventListener("abort", cleanup);
+    };
+    const timer = setTimeout(cleanup, this.stateTtlMs).unref();
+    lockSignal?.addEventListener("abort", cleanup, { once: true });
+    return {
       serviceId,
       toolName,
       args: structuredClone(args),
       requestState,
-      ...(downstreamRequestState ? { downstreamRequestState } : {}),
-      expiryTimer: setTimeout(() => {
-        this.pending.delete(requestState);
-        this.approvedContinuations.delete(requestState);
-      }, this.stateTtlMs)
+      downstreamRequestState,
+      cleanup
     };
-    state.expiryTimer.unref();
-    return state;
   }
 
   /**
@@ -199,8 +207,7 @@ export class ToolConfirmationInterceptor {
     ) {
       return null;
     }
-    states.delete(requestState);
-    clearTimeout(state.expiryTimer);
+    state.cleanup();
     return state;
   }
 
@@ -218,7 +225,8 @@ interface InvocationState {
   args: Record<string, unknown>;
   requestState: string;
   downstreamRequestState?: string;
-  expiryTimer: NodeJS.Timeout;
+  /** 撤销状态并移除定时器和锁监听器。 */
+  cleanup: () => void;
 }
 
 /**

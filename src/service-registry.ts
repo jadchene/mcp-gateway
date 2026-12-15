@@ -9,6 +9,7 @@ import type { McpClient } from "./mcp/client-types.ts";
 import type { DownstreamCallContext, DownstreamToolResult } from "./mcp/client-types.ts";
 import { StreamableHttpClient } from "./mcp/http-client.ts";
 import { matchesAnyToolNamePattern } from "./tool-name-pattern.ts";
+import { createServiceLock } from "./service-lock.ts";
 import { createTransparentTool, type TransparentTool } from "./transparent-tools.ts";
 import type { GatewayConfig, ServiceConfig, ServiceMetadata, ServiceRuntimeSnapshot, ToolDefinition } from "./types.ts";
 
@@ -44,6 +45,77 @@ export class ServiceRegistry {
    */
   private clients = new Map<string, McpClient>();
 
+  /** 同一个注册表的 HTTP 和 stdio 入口共用服务锁。 */
+  private readonly locks = new Map<string, ReturnType<typeof createServiceLock>>();
+  /** 按服务标识保留未确认结束的操作，避免禁用、删除或切换共享模式绕过暂停。 */
+  private readonly suspensions = new Map<string, Error>();
+  /** 共享模式也计数，避免热开启独占时遗漏仍在执行的旧调用。 */
+  private readonly activeCalls = new Map<string, number>();
+
+  /** 没有开启独占的服务时不增加客户端的工具数量。 */
+  public get hasExclusiveServices(): boolean {
+    return this.locks.size > 0;
+  }
+
+  /** 锁在服务配置生效时创建，无需等待首次业务调用。 */
+  public getServiceLock(serviceId: string) {
+    this.requireService(serviceId);
+    const lock = this.locks.get(serviceId);
+    if (!lock) throw new Error(`Service '${serviceId}' does not have exclusive mode enabled. Call its tools directly.`);
+    return lock;
+  }
+
+  /** 保留仍在独占的服务及其队列，仅移除已禁用、删除或改回共享的服务锁。 */
+  private syncServiceLocks(services: ServiceConfig[]): void {
+    const keep = new Set<string>();
+    for (const config of services) {
+      if (!config.exclusive) continue;
+      const { serviceId, lockIdleTimeoutSeconds } = config;
+      keep.add(serviceId);
+      const lock = this.locks.get(serviceId);
+      if (lock) lock.setIdleSeconds(lockIdleTimeoutSeconds);
+      else {
+        const client = this.clients.get(serviceId);
+        if (client) this.drainParkedForm(client);
+        const next = createServiceLock(serviceId, lockIdleTimeoutSeconds, this.activeCalls.has(serviceId));
+        const suspension = this.suspensions.get(serviceId);
+        if (suspension) next.suspend(suspension);
+        this.locks.set(serviceId, next);
+      }
+    }
+    for (const [id, lock] of this.locks) {
+      if (keep.has(id)) continue;
+      lock.dispose();
+      this.locks.delete(id);
+    }
+  }
+
+  /** 返回本次调用的结束回调，最后一个旧调用结束时才允许授予第一把锁。 */
+  private trackCall(serviceId: string): () => void {
+    this.activeCalls.set(serviceId, (this.activeCalls.get(serviceId) ?? 0) + 1);
+    return () => {
+      const remaining = this.activeCalls.get(serviceId)! - 1;
+      if (remaining) this.activeCalls.set(serviceId, remaining);
+      else {
+        this.activeCalls.delete(serviceId);
+        this.locks.get(serviceId)?.finishDraining();
+      }
+    };
+  }
+
+  /** 共享模式下已返回表单的调用仍在下游运行，补计到取消答复处理完毕。 */
+  private drainParkedForm(client: McpClient): void {
+    const completed = client.cancelParkedForm();
+    if (completed) void completed.then(this.trackCall(client.key));
+  }
+
+  /** 将执行结果未知的独占调用隔离到人工恢复为止，普通共享服务仍沿用原有错误处理。 */
+  private suspendService(serviceId: string): void {
+    const error = new Error(`Service '${serviceId}' execution status is unknown. Verify the downstream operation has stopped, then restart or reconnect the service from the Web console. If Web is disabled, restart the gateway after verification.`);
+    this.suspensions.set(serviceId, error);
+    this.locks.get(serviceId)?.suspend(error);
+  }
+
   /** null 表示路由模式；空目录表示透明模式下没有已发布工具。 */
   private transparentCatalog: Map<string, TransparentTool> | null = null;
   /** 只向订阅客户端发送一次完整目录的变更通知。 */
@@ -72,13 +144,13 @@ export class ServiceRegistry {
   }
 
   /** 同步发布工具声明和调用路由，跳过无变化的重载。 */
-  private publishToolCatalog(next = this.buildToolCatalog()): void {
+  private publishToolCatalog(next = this.buildToolCatalog(), locksChanged = false): void {
     for (const client of this.refreshRetries.keys()) {
       if (!this.canRefresh(client)) {
         this.cancelRefreshRetry(client);
       }
     }
-    if (isDeepStrictEqual(next, this.transparentCatalog)) return;
+    if (!locksChanged && isDeepStrictEqual(next, this.transparentCatalog)) return;
     this.transparentCatalog = next;
     this.catalogEvents.dispatchEvent(new Event("change"));
   }
@@ -175,7 +247,8 @@ export class ServiceRegistry {
         serviceId: id,
         status: this.transitions.get(id) ?? (this.stopped.has(id) ? "stopped"
           : client?.isConnected ? "running" : "failed"),
-        lastError: snapshot.runtime.lastError ?? (!client?.isConnected && !this.stopped.has(id) && !this.transitions.has(id) ? "下游连接已关闭" : null),
+        lastError: snapshot.runtime.lastError
+          ?? (!client?.isConnected && !this.stopped.has(id) && !this.transitions.has(id) ? "下游连接已关闭" : null),
         lastConnectedAt: snapshot.runtime.lastConnectedAt,
         toolCount: this.listTools(id).length
       };
@@ -187,6 +260,8 @@ export class ServiceRegistry {
     const operation = this.reloadPromise.catch(() => undefined).then(async () => {
       const snapshot = this.requireService(serviceId);
       const current = this.clients.get(serviceId);
+      // 此次重连自身中断的调用不能视为已被人工确认结束。
+      const recovering = this.suspensions.get(serviceId);
       if (action === "start" && current?.isConnected && !this.stopped.has(serviceId)) return;
       this.transitions.set(serviceId, action === "stop" ? "stopping" : "starting");
       try {
@@ -202,6 +277,10 @@ export class ServiceRegistry {
         this.clients.set(serviceId, next);
         snapshot.metadata = await next.getMetadata();
         this.markServiceAvailable(serviceId, next.restartCount);
+        if (recovering && recovering === this.suspensions.get(serviceId) && !this.activeCalls.has(serviceId)
+          && this.locks.get(serviceId)?.recover() !== false) {
+          this.suspensions.delete(serviceId);
+        }
       } catch (error) {
         snapshot.metadata = { ...snapshot.metadata, tools: [] };
         const message = error instanceof Error ? error.message : String(error);
@@ -236,6 +315,7 @@ export class ServiceRegistry {
    */
   public async initialize(config?: GatewayConfig): Promise<void> {
     if (config?.transparentTools) this.transparentCatalog = new Map();
+    if (config) this.syncServiceLocks(config.services);
     await this.reloadStrict(config);
   }
 
@@ -287,7 +367,9 @@ export class ServiceRegistry {
       const previousClients = this.clients;
       this.snapshots = nextSnapshots;
       this.clients = nextClients;
-      this.publishToolCatalog(catalog);
+      const hadLocks = this.hasExclusiveServices;
+      this.syncServiceLocks(nextConfig.services);
+      this.publishToolCatalog(catalog, hadLocks !== this.hasExclusiveServices);
       for (const [id, snapshot] of nextSnapshots) {
         const client = nextClients.get(id)!;
         this.cancelRefreshRetry(client);
@@ -309,14 +391,21 @@ export class ServiceRegistry {
    * Returns a sorted list of runtime service snapshots.
    */
   public listServices(): ServiceRuntimeSnapshot[] {
-    return [...this.snapshots.values()].sort((left, right) => left.config.serviceId.localeCompare(right.config.serviceId));
+    return [...this.snapshots.keys()].sort((left, right) => left.localeCompare(right))
+      .map(id => this.getService(id)!);
   }
 
   /**
    * Returns one runtime snapshot by service identifier.
    */
   public getService(serviceId: string): ServiceRuntimeSnapshot | null {
-    return this.snapshots.get(serviceId) ?? null;
+    const snapshot = this.snapshots.get(serviceId);
+    if (!snapshot) return null;
+    // 心跳恢复仅说明连接可用，不能覆盖仍需人工核实的执行状态。
+    const reason = this.suspensions.get(serviceId)?.message;
+    return reason
+      ? { ...snapshot, runtime: { ...snapshot.runtime, available: false, lastError: reason } }
+      : snapshot;
   }
 
   /**
@@ -360,6 +449,8 @@ export class ServiceRegistry {
     context: DownstreamCallContext = {}
   ): Promise<CallToolResult> {
     const snapshot = this.requireService(serviceId);
+    const suspension = this.suspensions.get(serviceId);
+    if (suspension) throw suspension;
     if (this.stopped.has(serviceId) || this.transitions.has(serviceId)) {
       throw new Error(`Service '${serviceId}' is stopped or changing state.`);
     }
@@ -372,8 +463,19 @@ export class ServiceRegistry {
     }
 
     const startedAt = Date.now();
+    const finish = this.trackCall(serviceId);
     try {
-      const result = await client.callTool(toolName, args, context);
+      const result = await client.callTool(toolName, args, {
+        ...context,
+        onExecutionUnknown: () => {
+          if (context.lockSignal || this.locks.has(serviceId)) this.suspendService(serviceId);
+        }
+      });
+      // 共享请求可能在切换独占后才返回首张表单，此时旧凭据已无法续调。
+      if (!context.lockSignal && this.locks.has(serviceId) && result.resultType === "input_required") {
+        this.drainParkedForm(client);
+        throw new Error(`Service '${serviceId}' switched to exclusive mode. Call gateway_try_lock and restart the tool call.`);
+      }
       this.markServiceAvailable(serviceId, client.restartCount);
       return {
         result,
@@ -389,6 +491,8 @@ export class ServiceRegistry {
       }
 
       throw error;
+    } finally {
+      finish();
     }
   }
 
@@ -415,6 +519,7 @@ export class ServiceRegistry {
    * Disposes all downstream clients during shutdown.
    */
   public async dispose(): Promise<void> {
+    this.syncServiceLocks([]);
     const clients = this.clients;
     this.clients = new Map();
     for (const client of this.refreshRetries.keys()) this.cancelRefreshRetry(client);
@@ -466,7 +571,7 @@ export class ServiceRegistry {
         serviceId,
         action: "reconnect",
         enabled: true,
-        available: true
+        available: this.getService(serviceId)!.runtime.available
       };
     } catch (error) {
       await nextClient.dispose().catch(() => undefined);
@@ -494,7 +599,7 @@ export class ServiceRegistry {
         serviceId,
         action: "reconnect",
         enabled: true,
-        available: snapshot.runtime.available
+        available: this.getService(serviceId)!.runtime.available
       };
     }
   }

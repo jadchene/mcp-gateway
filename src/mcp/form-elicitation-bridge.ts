@@ -44,13 +44,37 @@ export class FormElicitationBridge {
     }
 
     const release = await this.mutex.acquire(context.signal);
-    const state = createActiveCall(name, args, context.elicitForm, release);
+    // 旧协议在请求返回 input_required 后仍占用下游连接，换手时须同时释放该调用。
+    const lock = context.lockSignal;
+    if (lock?.aborted) {
+      release();
+      throw abortReason(lock);
+    }
+    // 仅挂起表单的正常回收沿用锁的取消原因，执行中断仍须报告状态未知。
+    const unlock = () => this.reset(state.parked && lock
+      ? abortReason(lock)
+      : new Error("Service lock ended during an active downstream call."));
+    const state = createActiveCall(name, args, context.elicitForm, () => {
+      lock?.removeEventListener("abort", unlock);
+      release();
+    });
+    lock?.addEventListener("abort", unlock, { once: true });
     this.activeCall = state;
-    void invoke(state.abortController.signal).then(
+    state.completed = invoke(state.abortController.signal).then(
       (value) => this.settle(state, { status: "fulfilled", value }),
       (error: unknown) => this.settle(state, { status: "rejected", error: normalizeError(error) })
     );
     return this.waitForResult(state, context);
+  }
+
+  /** 用表单取消答复结束旧调用，等待实际调用返回，保留超时和断线时的暂停保护。 */
+  public cancelParkedForm(): Promise<void> | undefined {
+    const state = this.activeCall;
+    if (!state?.parked || !state.pendingElicitation || state.cancelling) return;
+    state.cancelling = true;
+    state.pendingElicitation.response.resolve({ action: "cancel" });
+    state.pendingElicitation = null;
+    return state.completed;
   }
 
   /**
@@ -67,6 +91,7 @@ export class FormElicitationBridge {
         "Received form elicitation without an active downstream tool call."
       );
     }
+    if (state.cancelling) return { action: "cancel" };
     if (state.elicitForm) {
       return state.elicitForm(params, signal);
     }
@@ -111,7 +136,7 @@ export class FormElicitationBridge {
     context: DownstreamCallContext
   ): Promise<DownstreamToolResult> {
     const state = this.activeCall;
-    if (!state || state.requestState !== requestState) {
+    if (!state || state.cancelling || state.requestState !== requestState) {
       throw new ProtocolError(
         ProtocolErrorCode.InvalidParams,
         "Form elicitation state is invalid or has expired."
@@ -228,6 +253,10 @@ interface ActiveCall {
   release: () => void;
   released: boolean;
   parked: boolean;
+  /** 模式切换后不再接受上游续调，也不再向上游发出新表单。 */
+  cancelling: boolean;
+  /** 首轮返回 input_required 后仍跟踪真实调用的结束时间。 */
+  completed?: Promise<void>;
   abortController: AbortController;
   pendingElicitation: PendingElicitation | null;
   outcome: CallOutcome | null;
@@ -353,6 +382,7 @@ function createActiveCall(
     release,
     released: false,
     parked: false,
+    cancelling: false,
     abortController: new AbortController(),
     pendingElicitation: null,
     outcome: null,

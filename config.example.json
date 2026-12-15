@@ -11,6 +11,8 @@
       "enable": true,
       "name": "Local Tools",
       "description": "Local MCP service",
+      "exclusive": false,
+      "lockIdleTimeoutSeconds": 300,
       "callTimeoutMs": 120000,
       "confirmationRequiredTools": [
         "delete_*",

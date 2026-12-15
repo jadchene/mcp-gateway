@@ -16,6 +16,9 @@ const LEGACY_SESSION_IDLE_TIMEOUT_MS = 30 * 60 * 1_000;
 const LEGACY_SESSION_SWEEP_INTERVAL_MS = 60 * 1_000;
 const DEFAULT_MAX_REQUEST_BODY_BYTES = 16 * 1024 * 1024;
 
+/** 普通调用、长连接和等锁请求分别限流，确保持锁者仍能释放。 */
+type RequestSlot = "request" | "subscription" | "lockWait";
+
 /**
  * Exposes the gateway through SDK v2 Streamable HTTP.
  */
@@ -94,8 +97,7 @@ export class StreamableHttpGatewayServer {
 
     const maxConcurrentRequests = this.config.maxConcurrentRequests ?? 64;
     const maxRequestBodyBytes = this.config.maxRequestBodyBytes ?? DEFAULT_MAX_REQUEST_BODY_BYTES;
-    let activeRequests = 0;
-    let activeSubscriptions = 0;
+    const active: Record<RequestSlot, number> = { request: 0, subscription: 0, lockWait: 0 };
     this.server = http.createServer((request, response) => {
       let pathname: string;
       try {
@@ -115,32 +117,31 @@ export class StreamableHttpGatewayServer {
         response.writeHead(401, { "WWW-Authenticate": "Bearer" }).end();
         return;
       }
-      if (activeRequests >= maxConcurrentRequests) {
+      if (active.request >= maxConcurrentRequests) {
         response.writeHead(503, { "Retry-After": "1" }).end();
         return;
       }
-      activeRequests += 1;
-      let slot: "request" | "subscription" | "released" = "request";
+      active.request += 1;
+      let slot: RequestSlot | undefined = "request";
       const release = (): void => {
-        if (slot === "request") activeRequests -= 1;
-        if (slot === "subscription") activeSubscriptions -= 1;
-        slot = "released";
+        if (slot) active[slot] -= 1;
+        slot = undefined;
       };
       response.once("finish", release);
       response.once("close", release);
-      // 读完受限请求体后才转入订阅名额，慢请求和普通工具调用仍受原上限约束。
-      const admitSubscription = (): boolean => {
-        if (slot === "released") return false;
-        if (activeSubscriptions >= maxConcurrentRequests) {
+      // 读完受限请求体后才转入独立名额，慢请求仍受原上限约束。
+      const transfer = (next: RequestSlot): boolean => {
+        if (!slot) return false;
+        if (active[next] >= maxConcurrentRequests) {
           response.writeHead(503, { "Retry-After": "1" }).end();
           return false;
         }
-        activeRequests -= 1;
-        activeSubscriptions += 1;
-        slot = "subscription";
+        active[slot] -= 1;
+        active[next] += 1;
+        slot = next;
         return true;
       };
-      void handleBoundedRequest(request, response, maxRequestBodyBytes, handleMcp, this.logger, admitSubscription);
+      void handleBoundedRequest(request, response, maxRequestBodyBytes, handleMcp, this.logger, transfer);
     });
 
     await new Promise<void>((resolveListen, rejectListen) => {
@@ -283,14 +284,15 @@ async function handleBoundedRequest(
   maxBytes: number,
   handleMcp: ReturnType<typeof toNodeHandler>,
   logger: Logger,
-  admitSubscription: () => boolean
+  transfer: (next: RequestSlot) => boolean
 ): Promise<void> {
   try {
     const body = await readBoundedJsonBody(request, maxBytes);
     const isSubscription = request.method === "GET" && Boolean(request.headers["mcp-session-id"])
       || request.method === "POST" && body !== null && typeof body === "object"
         && "method" in body && body.method === "subscriptions/listen";
-    if (isSubscription && !admitSubscription()) return;
+    if (isSubscription && !transfer("subscription")) return;
+    if (request.method === "POST" && isLockWait(body) && !transfer("lockWait")) return;
     if (body === NO_BODY) {
       await handleMcp(request, response);
     } else {
@@ -319,6 +321,14 @@ async function handleBoundedRequest(
 }
 
 const NO_BODY = Symbol("no-http-body");
+
+/** 仅对显式允许等待的加锁请求分配等锁名额，参数合法性仍由 MCP SDK 校验。 */
+function isLockWait(body: unknown): boolean {
+  const rpc = body as { method?: unknown; params?: { name?: unknown; arguments?: { waitSeconds?: unknown } } } | null;
+  const wait = rpc?.params?.arguments?.waitSeconds;
+  return rpc?.method === "tools/call" && rpc.params?.name === "gateway_try_lock"
+    && typeof wait === "number" && wait > 0;
+}
 
 async function readBoundedJsonBody(
   request: http.IncomingMessage,

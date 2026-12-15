@@ -5,21 +5,23 @@ description: Use when discovering or calling downstream tools through MCP Gatewa
 
 # MCP Gateway
 
-Use the gateway as the single entry point for downstream MCP services.
+## Calling tools
 
-## Workflow
+Reuse known service IDs and tools. If the service ID or mode is unclear, check `gateway_list_services` for `serviceId` and `transparentTools`.
 
-If the matching tool is already available from this gateway in the current session, call it directly. Otherwise, reuse the known `serviceId` and mode. Call `gateway_list_services` only when the service ID or mode is unclear. Its `transparentTools` flag gives the current mode.
+- **Transparent (`true`)** — Search by service ID and action if needed. Use the published tool's own arguments.
+- **Routing (`false`)** — Pass `serviceId`, `toolName`, and `arguments` to `gateway_call_tool`. Use `{}` for no arguments. Find missing names with `gateway_list_tools`. Check unfamiliar or safety-sensitive arguments with `includeSchema: true` or `gateway_get_tool_schema`. In a partial batch result, resolve only the names in `errors`.
 
-- **Transparent (`true`)** — To find a tool, search this gateway by `serviceId` and action keywords. Call the matching published tool with its own arguments.
-- **Routing (`false`)** — Call `gateway_call_tool` with the known service ID, tool name, and arguments. Use `gateway_list_tools` to find missing tool names. Obtain unfamiliar or safety-sensitive schemas with `includeSchema: true` or `gateway_get_tool_schema`. For batch schema requests, resolve only names listed in `errors`.
+## Exclusive services
 
-## Diagnostics and Control
+In either mode, lock the service before the first call if the tool description requires it or the service reports `exclusive: true`. If unsure, check `gateway_get_service`.
 
-- Treat `serviceId` as a downstream identifier, never as a gateway-owned tool.
-- Use `gateway_get_service` for connection diagnostics. Use `gateway_manage_service` only when explicitly requested: `reconnect` does not change config, while `enable` and `disable` persist.
+1. Call `gateway_try_lock` with `serviceId`. Optional `waitSeconds` sets the maximum wait (default 0). Proceed only on `acquired: true`.
+2. Hold the lock across task steps. If it expires, discard pending continuations, reacquire the lock, and verify the current state before continuing.
+3. After all calls finish, release any lock you still hold, even on failure. Call `gateway_release_lock` once with the same `serviceId`.
 
-## Safety
+## Results and recovery
 
-- Treat gateway failures and structured downstream error results as failures.
-- Resume an `input_required` result with the returned opaque state and matching input responses.
+- For `input_required`, use the client's continuation flow with the actual responses and the latest `requestState` if supplied. Exclusive services issue a single-use token for each round.
+- Check gateway and downstream errors. If execution status is unknown, stop using the service. Ask the operator to verify that the operation has stopped before restoring service. Do not retry automatically.
+- Use `gateway_manage_service` only when explicitly requested. `reconnect` preserves the config and any suspension. `enable` and `disable` persist changes.

@@ -31,6 +31,19 @@ const DEFAULT_CALL_TIMEOUT_MS = 120_000;
 const MAX_DOWNSTREAM_TOOLS = 5_000;
 const MAX_TOOL_CATALOG_BYTES = 5 * 1024 * 1024;
 
+/** MCP 保留无前缀的进度与追踪字段，以及前缀第二段为 mcp 或 modelcontextprotocol 的命名空间。 */
+const RESERVED_META_KEYS = new Set(["progressToken", "traceparent", "tracestate", "baggage"]);
+const RESERVED_META_PREFIX = /^[^./]+\.(?:mcp|modelcontextprotocol)(?:\.[^/]+)?\//i;
+
+/** 仅透传本次调用的扩展字段，保留原始客户端身份，其余协议字段由下游 SDK 管理。 */
+function downstreamRequestMeta({ requestMeta, clientInfo }: DownstreamCallContext): CallToolRequestParams["_meta"] {
+  const meta = Object.fromEntries(Object.entries(requestMeta ?? {}).filter(
+    ([key]) => !RESERVED_META_KEYS.has(key) && !RESERVED_META_PREFIX.test(key)
+  ));
+  if (clientInfo) meta[CLIENT_INFO_META_KEY] = clientInfo;
+  return Object.keys(meta).length ? structuredClone(meta) : undefined;
+}
+
 /**
  * Creates one fresh SDK transport for a downstream connection attempt.
  */
@@ -95,6 +108,11 @@ export class SdkMcpClient implements McpClient {
 
   /** 配置热更新时可以沿用同一连接的有效目录。 */
   public get cachedMetadata(): ServiceMetadata | null { return this.metadata; }
+
+  /** 旧协议表单占用下游连接，交接前须等下游处理完取消答复。 */
+  public cancelParkedForm(): Promise<void> | undefined {
+    return this.formElicitationBridge.cancelParkedForm();
+  }
 
   /** 仅由显式启动或恢复操作重新启用连接。 */
   public activate(): void { this.disposed = false; }
@@ -241,13 +259,13 @@ export class SdkMcpClient implements McpClient {
     try {
       client = await this.requireClient();
       const callClient = client;
+      const meta = downstreamRequestMeta(context);
       const params: CallToolRequestParams = {
         name,
         arguments: args,
-        // 将原始客户端身份随调用传递，由下游自行选择元数据格式。
-        ...(context.clientInfo ? { _meta: { [CLIENT_INFO_META_KEY]: structuredClone(context.clientInfo) } } : {}),
+        ...(meta ? { _meta: meta } : {}),
         ...(context.inputResponses ? { inputResponses: context.inputResponses } : {}),
-        ...(context.requestState ? { requestState: context.requestState } : {})
+        ...(context.requestState !== undefined ? { requestState: context.requestState } : {})
       };
       const invoke = async (signal: AbortSignal): Promise<CallToolResult | InputRequiredResult> => {
         const callSignal = combineWithTimeout(signal, this.service.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS);
@@ -255,10 +273,19 @@ export class SdkMcpClient implements McpClient {
         // 手动处理现代协议的确认轮次时，SDK 2.4 会过早校验中间结果。
         const finalOutput = callClient.getProtocolEra() === "modern" ? tool?.outputSchema : undefined;
         const validateOutput = finalOutput ? compileOutputSchema(name, finalOutput) : undefined;
+        callSignal.throwIfAborted();
+        context.lockSignal?.throwIfAborted();
         const result = await callClient.callTool(params, {
           signal: callSignal,
           allowInputRequired: true,
           toolDefinition: finalOutput && tool ? { ...tool, outputSchema: undefined } : tool
+        }).catch(error => {
+          // 调用取消、超时或传输中断均不能证明下游已停止。明确的协议拒绝无需暂停。
+          const parkedRelease = context.lockSignal?.aborted && callSignal.reason === context.lockSignal.reason;
+          if (!parkedRelease && (callSignal.aborted || !isNonRetryable(normalizeError(error)))) {
+            context.onExecutionUnknown?.();
+          }
+          throw error;
         });
         if (validateOutput && !isInputRequiredResult(result) && !result.isError) {
           const checked = validateOutput(result.structuredContent);

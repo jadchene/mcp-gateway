@@ -38,7 +38,11 @@ export function createTransparentTool(service: ServiceConfig, tool: ToolDefiniti
     definition: {
       ...metadata,
       name,
-      description: [serviceLabel, tool.description ?? tool.title ?? tool.name].join(" — "),
+      description: [
+        serviceLabel,
+        ...(service.exclusive ? [`Acquire gateway_try_lock for '${service.serviceId}' first. Use gateway_release_lock when done.`] : []),
+        tool.description ?? tool.title ?? tool.name
+      ].join(" — "),
       inputSchema: inputSchema ?? { type: "object" },
       ...(outputSchema ? { outputSchema } : {})
     } as Tool

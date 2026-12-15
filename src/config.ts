@@ -110,6 +110,10 @@ function validateServiceConfig(input: unknown): ServiceConfig {
 
   const serviceId = requireNonEmptyString(input.serviceId, "service.serviceId");
   const enable = optionalBoolean(input.enable, `service '${serviceId}' enable`) ?? true;
+  const exclusive = optionalBoolean(input.exclusive, `service '${serviceId}' exclusive`) ?? false;
+  const lockIdleTimeoutSeconds = optionalInteger(
+    input.lockIdleTimeoutSeconds, `service '${serviceId}' lockIdleTimeoutSeconds`, 1, 86400
+  );
   const codexAutoReview = optionalBoolean(input.codexAutoReview, `service '${serviceId}' codexAutoReview`) ?? false;
   const name = requireNonEmptyString(input.name, `service '${serviceId}' name`);
   const webUrl = optionalString(input.webUrl, `service ${serviceId} webUrl`);
@@ -137,6 +141,8 @@ function validateServiceConfig(input: unknown): ServiceConfig {
     serviceId,
     ...(webUrl === undefined ? {} : { webUrl }),
     enable,
+    exclusive,
+    ...(lockIdleTimeoutSeconds === undefined ? {} : { lockIdleTimeoutSeconds }),
     codexAutoReview,
     name,
     description,

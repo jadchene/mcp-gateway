@@ -77,6 +77,10 @@ export function createGatewayMcpServer(
         const downstreamContext = toDownstreamContext(
           context, server.server.getClientCapabilities(), server.server.getClientVersion()
         );
+        // 旧版 HTTP 客户端异常断开时可能没有发送 MCP 取消通知。
+        if (tool.name === "gateway_try_lock" && context.http?.req) {
+          downstreamContext.signal = AbortSignal.any([context.mcpReq.signal, context.http.req.signal]);
+        }
         return engine.executeTool(
           tool.name,
           args,
@@ -91,7 +95,9 @@ export function createGatewayMcpServer(
     registered.length = 0;
     const catalog = engine.registry.toolCatalog;
     for (const tool of gatewayTools) {
-      if (catalog && !["gateway_list_services", "gateway_get_service", "gateway_manage_service"].includes(tool.name)) continue;
+      if (tool.name === "gateway_try_lock" || tool.name === "gateway_release_lock") {
+        if (!engine.registry.hasExclusiveServices) continue;
+      } else if (catalog && !["gateway_list_services", "gateway_get_service", "gateway_manage_service"].includes(tool.name)) continue;
       registered.push(registerGatewayTool(tool));
     }
     for (const entry of catalog?.values() ?? []) {
@@ -144,12 +150,17 @@ function toDownstreamContext(
   if (!context.mcpReq.envelope) {
     normalizeLegacyFormElicitationCapability(clientCapabilities);
   }
+  const requestMeta = context.mcpReq._meta;
+  const threadId = requestMeta?.threadId;
+  const requestState = context.mcpReq.requestState<string>();
   return {
     signal: context.mcpReq.signal,
+    ...(requestMeta ? { requestMeta } : {}),
+    ...(typeof threadId === "string" && threadId.trim() ? { threadId } : {}),
     ...(clientCapabilities ? { clientCapabilities } : {}),
     ...(clientInfo ? { clientInfo } : {}),
     ...(context.mcpReq.inputResponses ? { inputResponses: context.mcpReq.inputResponses } : {}),
-    ...(context.mcpReq.requestState<string>() ? { requestState: context.mcpReq.requestState<string>() } : {}),
+    ...(requestState !== undefined ? { requestState } : {}),
     ...(!context.mcpReq.envelope
       ? {
           elicitForm: (params: ElicitRequestFormParams, signal: AbortSignal) => context.mcpReq.elicitInput(
