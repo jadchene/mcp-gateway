@@ -77,10 +77,6 @@ export function createGatewayMcpServer(
         const downstreamContext = toDownstreamContext(
           context, server.server.getClientCapabilities(), server.server.getClientVersion()
         );
-        // 旧版 HTTP 客户端异常断开时可能没有发送 MCP 取消通知。
-        if (tool.name === "gateway_try_lock" && context.http?.req) {
-          downstreamContext.signal = AbortSignal.any([context.mcpReq.signal, context.http.req.signal]);
-        }
         return engine.executeTool(
           tool.name,
           args,
@@ -155,6 +151,7 @@ function toDownstreamContext(
   const requestState = context.mcpReq.requestState<string>();
   return {
     signal: context.mcpReq.signal,
+    disconnectSignal: context.http?.req?.signal,
     ...(requestMeta ? { requestMeta } : {}),
     ...(typeof threadId === "string" && threadId.trim() ? { threadId } : {}),
     ...(clientCapabilities ? { clientCapabilities } : {}),

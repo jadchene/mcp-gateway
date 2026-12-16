@@ -7,6 +7,13 @@ import { matchesAnyToolNamePattern } from "./tool-name-pattern.ts";
 import { MAX_WAIT_SECONDS } from "./service-lock.ts";
 import type { JsonObject, ServiceConfig, ServiceRuntimeSnapshot } from "./types.ts";
 
+/** 旧协议 HTTP 客户端直接断线时，等锁和独占调用都可能收不到 MCP 取消通知。 */
+function withDisconnectSignal(context: DownstreamCallContext): DownstreamCallContext {
+  const { signal, disconnectSignal } = context;
+  if (!disconnectSignal) return context;
+  return { ...context, signal: signal ? AbortSignal.any([signal, disconnectSignal]) : disconnectSignal };
+}
+
 /**
  * Handles MCP JSON-RPC requests independently of the outer transport.
  */
@@ -80,7 +87,7 @@ export class McpGatewayEngine {
         const serviceId = requireString(args.serviceId, "The 'serviceId' argument must be a string.");
         const lock = this.registry.getServiceLock(serviceId);
         return successContent(toolName === "gateway_try_lock"
-          ? await lock.tryLock(context, args.waitSeconds ?? 0)
+          ? await lock.tryLock(withDisconnectSignal(context), args.waitSeconds ?? 0)
           : lock.release(context));
       }
       case "gateway_call_tool":
@@ -207,7 +214,7 @@ export class McpGatewayEngine {
     const invoke = (callContext: DownstreamCallContext) =>
       this.invokeTool(serviceId, toolName, toolArgs, callContext, snapshot?.config);
     return snapshot?.config.exclusive
-      ? this.registry.getServiceLock(serviceId).run(context, invoke)
+      ? this.registry.getServiceLock(serviceId).run(withDisconnectSignal(context), invoke)
       : invoke(context);
   }
 

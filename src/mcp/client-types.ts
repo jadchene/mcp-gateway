@@ -16,12 +16,14 @@ export interface DownstreamCallContext {
   threadId?: string;
   /** 持锁周期结束时取消仍在等待表单回复的旧协议调用。 */
   lockSignal?: AbortSignal;
-  /** 仅在已发出调用但无法确认下游执行结束时通知注册表。 */
-  onExecutionUnknown?: () => void;
+  /** 已发出调用但无法确认执行结束时，向注册表提供可公开的失败摘要。 */
+  onExecutionUnknown?: (failure: Error) => void;
   /**
    * Cancels only the active downstream call.
    */
   signal?: AbortSignal;
+  /** 旧协议 HTTP 上游可能直接断线，独占服务还需监听请求连接。 */
+  disconnectSignal?: AbortSignal;
   /**
    * Declares the upstream client's capabilities for this request.
    */

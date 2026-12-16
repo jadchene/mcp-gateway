@@ -5,6 +5,8 @@ import {
   ProtocolError,
   ProtocolErrorCode,
   isInputRequiredResult,
+  SdkError,
+  SdkErrorCode,
   SdkHttpError,
   type CallToolRequestParams,
   type CallToolResult,
@@ -256,6 +258,12 @@ export class SdkMcpClient implements McpClient {
     context: DownstreamCallContext = {}
   ): Promise<CallToolResult | InputRequiredResult> {
     let client: Client | null = null;
+    const timeout = this.service.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS;
+    const executionFailure = (code: string, cause: Error) => new UnknownExecutionError(
+      `Downstream tool '${name}' in service '${this.key}' failed (${code}, timeout ${timeout} ms). ` +
+      "The execution status is unknown and the gateway did not replay it.",
+      { cause }
+    );
     try {
       client = await this.requireClient();
       const callClient = client;
@@ -267,8 +275,10 @@ export class SdkMcpClient implements McpClient {
         ...(context.inputResponses ? { inputResponses: context.inputResponses } : {}),
         ...(context.requestState !== undefined ? { requestState: context.requestState } : {})
       };
-      const invoke = async (signal: AbortSignal): Promise<CallToolResult | InputRequiredResult> => {
-        const callSignal = combineWithTimeout(signal, this.service.callTimeoutMs ?? DEFAULT_CALL_TIMEOUT_MS);
+      const invoke = async (
+        signal: AbortSignal, onExecutionUnknown = context.onExecutionUnknown
+      ): Promise<CallToolResult | InputRequiredResult> => {
+        const callSignal = combineWithTimeout(signal, timeout);
         const tool = this.tools.get(name);
         // 手动处理现代协议的确认轮次时，SDK 2.4 会过早校验中间结果。
         const finalOutput = callClient.getProtocolEra() === "modern" ? tool?.outputSchema : undefined;
@@ -277,15 +287,20 @@ export class SdkMcpClient implements McpClient {
         context.lockSignal?.throwIfAborted();
         const result = await callClient.callTool(params, {
           signal: callSignal,
+          timeout,
           allowInputRequired: true,
           toolDefinition: finalOutput && tool ? { ...tool, outputSchema: undefined } : tool
         }).catch(error => {
           // 调用取消、超时或传输中断均不能证明下游已停止。明确的协议拒绝无需暂停。
           const parkedRelease = context.lockSignal?.aborted && callSignal.reason === context.lockSignal.reason;
-          if (!parkedRelease && (callSignal.aborted || !isNonRetryable(normalizeError(error)))) {
-            context.onExecutionUnknown?.();
-          }
-          throw error;
+          const cause = normalizeError(error);
+          if (parkedRelease || (!callSignal.aborted && isNonRetryable(cause))) throw cause;
+
+          const code = callFailureCode(cause, signal, callSignal, context.lockSignal);
+          const failure = executionFailure(code, cause);
+          this.logger.warn("downstream.execution_unknown", { serviceId: this.key, toolName: name, timeoutMs: timeout, code });
+          onExecutionUnknown?.(failure);
+          throw failure;
         });
         if (validateOutput && !isInputRequiredResult(result) && !result.isError) {
           const checked = validateOutput(result.structuredContent);
@@ -314,6 +329,11 @@ export class SdkMcpClient implements McpClient {
         throw normalized;
       }
       await this.disposeConnection(client);
+      if (normalized instanceof UnknownExecutionError) throw normalized;
+      // 旧协议下 SDK 先通知连接关闭，表单桥可能早于请求的拒绝回调返回。
+      if (normalized instanceof SdkError && normalized.code === SdkErrorCode.ConnectionClosed) {
+        throw executionFailure(normalized.code, normalized);
+      }
       throw new Error(
         `Downstream tool '${name}' failed; execution status is unknown and the gateway did not replay it. ${normalized.message}`,
         { cause: normalized }
@@ -560,7 +580,9 @@ export class SdkMcpClient implements McpClient {
     if (this.client !== client) {
       return;
     }
-    this.formElicitationBridge.reset(new Error(`Downstream service '${this.key}' connection was closed.`));
+    this.formElicitationBridge.reset(new SdkError(
+      SdkErrorCode.ConnectionClosed, `Downstream service '${this.key}' connection was closed.`
+    ));
     this.heartbeat?.abort();
     this.heartbeat = undefined;
     this.toolSubscription?.abort();
@@ -622,6 +644,22 @@ function isHttpRequestRejected(error: unknown): boolean {
 }
 
 class ResourceLimitError extends Error {}
+
+/** 已包含本次调用的公开诊断，原始错误仅保留在 cause 中。
+ * @author chenjd
+ * @created 2026-12-16 14:38:38
+ */
+class UnknownExecutionError extends Error {}
+
+/** SDK 也会将主动取消包装成 REQUEST_TIMEOUT，以最先触发的信号为准。 */
+function callFailureCode(error: Error, signal: AbortSignal, callSignal: AbortSignal, lock?: AbortSignal): string {
+  if (callSignal.aborted) {
+    if (callSignal.reason !== signal.reason) return SdkErrorCode.RequestTimeout;
+    if (signal.reason instanceof SdkError && signal.reason.code === SdkErrorCode.ConnectionClosed) return signal.reason.code;
+    return lock?.aborted ? "LOCK_ENDED" : "UPSTREAM_CANCELLED";
+  }
+  return error instanceof SdkError ? error.code : error.name;
+}
 
 /**
  * Normalizes unknown thrown values into Error instances.

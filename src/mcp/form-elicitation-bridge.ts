@@ -36,7 +36,7 @@ export class FormElicitationBridge {
     name: string,
     args: Record<string, unknown>,
     context: DownstreamCallContext,
-    invoke: (signal: AbortSignal) => Promise<DownstreamToolResult>
+    invoke: (signal: AbortSignal, onExecutionUnknown: (failure: Error) => void) => Promise<DownstreamToolResult>
   ): Promise<DownstreamToolResult> {
     const requestState = context.requestState;
     if (requestState?.startsWith(BRIDGE_STATE_PREFIX)) {
@@ -50,17 +50,24 @@ export class FormElicitationBridge {
       release();
       throw abortReason(lock);
     }
-    // 仅挂起表单的正常回收沿用锁的取消原因，执行中断仍须报告状态未知。
-    const unlock = () => this.reset(state.parked && lock
-      ? abortReason(lock)
-      : new Error("Service lock ended during an active downstream call."));
+    // 暂停服务会同步解除锁，先保留触发暂停的这次调用的异常。
+    let failure: Error | undefined;
+    const onExecutionUnknown = (error: Error) => {
+      failure ??= error;
+      context.onExecutionUnknown?.(failure);
+    };
+    const unlock = () => {
+      if (failure) this.reset(failure);
+      else if (state.parked && lock) this.reset(abortReason(lock));
+      else this.reset(new Error("Service lock ended during an active downstream call."));
+    };
     const state = createActiveCall(name, args, context.elicitForm, () => {
       lock?.removeEventListener("abort", unlock);
       release();
     });
     lock?.addEventListener("abort", unlock, { once: true });
     this.activeCall = state;
-    state.completed = invoke(state.abortController.signal).then(
+    state.completed = invoke(state.abortController.signal, onExecutionUnknown).then(
       (value) => this.settle(state, { status: "fulfilled", value }),
       (error: unknown) => this.settle(state, { status: "rejected", error: normalizeError(error) })
     );

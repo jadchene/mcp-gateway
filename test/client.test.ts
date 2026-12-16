@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { Client } from "@modelcontextprotocol/client";
 
 import { Logger } from "../src/logger.ts";
 import {
@@ -11,6 +12,29 @@ import {
   resolvePowerShellHost,
   resolveWindowsNpmShim
 } from "../src/mcp/client.ts";
+
+test("SDK 和取消信号使用相同的调用期限，业务 timeoutMs 不影响网关超时", async t => {
+  const calls = t.mock.method(Client.prototype, "callTool");
+  const deadlines = t.mock.method(AbortSignal, "timeout");
+  for (const callTimeoutMs of [undefined, 5000, 90000]) {
+    const client = new StdioMcpClient({
+      serviceId: "demo", name: "Demo", enable: true, callTimeoutMs,
+      transport: { type: "stdio", command: process.execPath, args: [resolve("examples/echo-service.ts")] }
+    }, new Logger());
+    try {
+      await client.getMetadata();
+      deadlines.mock.resetCalls();
+      await client.callTool("echo", { message: "ok", timeoutMs: 42 });
+      const [params, options] = calls.mock.calls.at(-1)!.arguments;
+      assert.equal(params.arguments?.timeoutMs, 42);
+      assert.equal(options?.timeout, callTimeoutMs ?? 120000);
+      assert.ok(deadlines.mock.calls.some(call => call.arguments[0] === options?.timeout));
+    } finally {
+      await client.dispose();
+    }
+  }
+  assert.equal(calls.mock.callCount(), 3);
+});
 
 test("mergeEnvironment excludes secrets unless explicitly allowed", () => {
   const previous = process.env.MCP_GATEWAY_TEST_SECRET;

@@ -2,6 +2,25 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { FormElicitationBridge } from "../src/mcp/form-elicitation-bridge.ts";
 
+test("同步暂停独占锁时保留原始错误，独立失锁仍报告锁结束", async () => {
+  const bridge = new FormElicitationBridge();
+  const lock = new AbortController();
+  const failure = new Error("downstream timed out");
+  await assert.rejects(bridge.execute("slow", {}, {
+    lockSignal: lock.signal,
+    onExecutionUnknown: () => lock.abort()
+  }, async (_, report) => {
+    report(failure);
+    throw failure;
+  }), error => error === failure);
+
+  const next = new AbortController();
+  await assert.rejects(bridge.execute("next", {}, { lockSignal: next.signal }, async () => {
+    next.abort();
+    return { content: [] };
+  }), /Service lock ended/);
+});
+
 test("FormElicitationBridge rejects an expired continuation token", async () => {
   const bridge = new FormElicitationBridge();
   await assert.rejects(

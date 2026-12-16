@@ -110,8 +110,10 @@ export class ServiceRegistry {
   }
 
   /** 将执行结果未知的独占调用隔离到人工恢复为止，普通共享服务仍沿用原有错误处理。 */
-  private suspendService(serviceId: string): void {
-    const error = new Error(`Service '${serviceId}' execution status is unknown. Verify the downstream operation has stopped, then restart or reconnect the service from the Web console. If Web is disabled, restart the gateway after verification.`);
+  private suspendService(serviceId: string, message: string): void {
+    // 并行失败保留首次暂停原因。每次都更新对象，防止重连误解除期间新增的暂停。
+    const error = new Error(this.suspensions.get(serviceId)?.message ??
+      `${message} Verify the downstream operation has stopped, then restart or reconnect the service from the Web console. If Web is disabled, restart the gateway after verification.`);
     this.suspensions.set(serviceId, error);
     this.locks.get(serviceId)?.suspend(error);
   }
@@ -467,8 +469,8 @@ export class ServiceRegistry {
     try {
       const result = await client.callTool(toolName, args, {
         ...context,
-        onExecutionUnknown: () => {
-          if (context.lockSignal || this.locks.has(serviceId)) this.suspendService(serviceId);
+        onExecutionUnknown: failure => {
+          if (context.lockSignal || this.locks.has(serviceId)) this.suspendService(serviceId, failure.message);
         }
       });
       // 共享请求可能在切换独占后才返回首张表单，此时旧凭据已无法续调。
@@ -486,7 +488,7 @@ export class ServiceRegistry {
       const message = error instanceof Error ? error.message : String(error);
       this.markServiceUnavailable(serviceId, message, client.restartCount);
 
-      if (client.isUnavailable) {
+      if (client.isUnavailable && !this.suspensions.has(serviceId)) {
         throw new Error(`Service '${serviceId}' is unavailable. ${client.unavailableMessage ?? message}`);
       }
 
